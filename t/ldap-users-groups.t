@@ -130,6 +130,14 @@ my ($bg) = grep { $_->get_value('cn') eq 'bob' } @{ $bob_group // [] };
 ( $entry, $err ) = pt_try( sub { $pt->getUserEntry( { user => 'bob' } ) } );
 is( $entry->get_value('gidNumber'), $bg->get_value('gidNumber'), "user's gidNumber matches the auto-created group" );
 
+# An explicit home wins over HOMEproto.
+( $ret, $err ) = pt_try( sub { $pt->addUser( { user => 'carol', group => 'devs', home => '/srv/carol' } ) } );
+is( $err, '', 'addUser with a home succeeds' );
+( $entry, $err ) = pt_try( sub { $pt->getUserEntry( { user => 'carol' } ) } );
+is( $entry->get_value('homeDirectory'), '/srv/carol', 'specified home is used' );
+( $ret, $err ) = pt_try( sub { $pt->deleteUser( { user => 'carol', removeGroup => 0 } ) } );
+is( $err, '', 'carol removed again' );
+
 # Error paths.
 ( $ret, $err ) = pt_try( sub { $pt->addUser( { user => 'alice' } ) } );
 isnt( $err, '', 'duplicate user fails' );
@@ -245,6 +253,22 @@ is( $entry->get_value('gidNumber'), 5001, "member's primary GID followed the gro
 isnt( $err, '', 'non-numeric group GID change fails' );
 is( $pt->error, 8, 'non-numeric group GID sets error 8' );
 
+# A user that can't be updated must not be reported as a success. The update of
+# the user entry is redirected to a DN that does not exist, so that the server
+# rejects it.
+{
+	my $real_update = \&Net::LDAP::Entry::update;
+	no warnings 'redefine';
+	local *Net::LDAP::Entry::update = sub {
+		my ( $updating, $ldap ) = @_;
+		return $real_update->(@_) if $updating->dn !~ /^uid=/;
+		return $ldap->modify( "uid=nosuchuser,$userbase", replace => { gidNumber => 5002 } );
+	};
+	( $ret, $err ) = pt_try( sub { $pt->groupGIDchange( { group => 'devs', gid => 5002 } ) } );
+	isnt( $err, '', 'failing to update the primary GID of a user fails' );
+	is( $pt->error, 29, 'and sets error 29' );
+}
+
 # ── deleteUser ──────────────────────────────────────────────────────────────
 
 # bob: primary group 'bob' was auto-created and bob is its only (implicit)
@@ -269,6 +293,36 @@ is( scalar @after, 0, "deleted user's memberUid removed from other groups" );
 ( $ret, $err ) = pt_try( sub { $pt->deleteUser( { user => 'bob' } ) } );
 isnt( $err, '', 'deleting a nonexistent user fails' );
 is( $pt->error, 17, 'unknown user delete sets error 17' );
+
+# ── removing a user must not remove a primary group others still use ─────────
+
+( $ret, $err ) = pt_try( sub { $pt->addGroup( { group => 'shared', gid => 7000 } ) } );
+is( $err, '', 'shared group added' );
+for my $user (qw(dave erin frank)) {
+	( $ret, $err ) = pt_try( sub { $pt->addUser( { user => $user, group => 'shared' } ) } );
+	is( $err, '', "$user added with it as the primary group" );
+}
+
+# nobody is an explicit member
+( $ret, $err ) = pt_try( sub { $pt->onlyMember( { user => 'dave', group => 'shared' } ) } );
+is( $err, '', 'onlyMember ran' );
+ok( !$ret, 'onlyMember false when it is the primary group of others' );
+( $ret, $err ) = pt_try( sub { $pt->deleteUser( { user => 'dave' } ) } );
+is( $err, '', 'dave removed' );
+ok( $pt->isLDAPgroup('shared'), 'group kept as it is the primary group of others' );
+
+# the user being removed is the only explicit member
+( $ret, $err ) = pt_try( sub { $pt->groupAddUser( { group => 'shared', user => 'erin' } ) } );
+is( $err, '', 'erin added as an explicit member' );
+( $ret, $err ) = pt_try( sub { $pt->deleteUser( { user => 'erin' } ) } );
+is( $err, '', 'erin removed' );
+ok( $pt->isLDAPgroup('shared'), 'group kept when the removed user was the only explicit member' );
+
+# the last user still takes the group with them
+( $ret, $err ) = pt_try( sub { $pt->deleteUser( { user => 'frank' } ) } );
+is( $err, '', 'frank removed' );
+( $ret, $err ) = pt_try( sub { $pt->isLDAPgroup('shared') } );
+ok( !$ret, 'group removed along with the last user' );
 
 # ── deleteGroup ─────────────────────────────────────────────────────────────
 

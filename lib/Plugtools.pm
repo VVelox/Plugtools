@@ -622,9 +622,11 @@ sub addUser {
 		( undef, undef, $args{gid} ) = $self->_nssGroupByName( $args{group} );
 	}
 
-	#build the user
-	$args{home} = $self->{ini}->{''}->{HOMEproto};
-	$args{home} =~ s/\%\%USERNAME\%\%/$args{user}/g;
+	#make sure we have a home
+	if ( !defined( $args{home} ) ) {
+		$args{home} = $self->{ini}->{''}->{HOMEproto};
+		$args{home} =~ s/\%\%USERNAME\%\%/$args{user}/g;
+	}
 
 	# builds the posixAccount entry
 	my $cn    = $args{user};
@@ -1454,7 +1456,7 @@ sub groupGIDchange {
 
 		#update the entry
 		my $mesg4 = $entry->update($ldap);
-		if ( $mesg2->{errorMessage} ne '' ) {
+		if ( $mesg4->code ) {
 			$self->{error} = 29;
 			$self->{errorString}
 				= 'Changing the GID to "'
@@ -1463,11 +1465,11 @@ sub groupGIDchange {
 				. $gid
 				. '" for  "'
 				. $entry->dn
-				. '" failed. $mesg4->{errorMessage}="'
-				. $mesg4->{errorMessage} . '"';
+				. '" failed. $mesg4->error="'
+				. $mesg4->error . '"';
 			$self->warn;
 			return undef;
-		} ## end if ( $mesg2->{errorMessage} ne '' )
+		} ## end if ( $mesg4->code )
 
 		#dump the entry if asked
 		if ( $args{dump} ) {
@@ -1936,7 +1938,8 @@ This figures out if a user is the only member of a group.
 
 This returns true if the user is the only member of that group. A value
 of false means that user is not in that group and there are no members or
-that it that there are other members.
+that there are other members. Users with it as their primary group count as
+members, even if they are not explicitly listed as one.
 
 =head3 args hash
 
@@ -2004,6 +2007,23 @@ sub onlyMember {
 		return undef;
 	}
 	my $gid = $usr_entry->get_value('gidNumber');
+
+	#it is not the only member if it is the primary group of any other users
+	my $primary_mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{userbase},
+		filter => '(&(objectClass=posixAccount)(gidNumber=' . escape_filter_value($ggid) . '))',
+		attrs  => ['uid'],
+	);
+	if ( $primary_mesg->code ) {
+		$self->{error} = 37;
+		$self->{errorString}
+			= 'Searching for users with "' . $args{group} . '" as the primary group failed: ' . $primary_mesg->error;
+		$self->warn;
+		return undef;
+	}
+	if ( grep { $_->dn ne $usr_entry->dn } $primary_mesg->entries ) {
+		return undef;
+	}
 
 	#get the list of explicit members from LDAP
 	my @membersA = $grp_entry->get_value('memberUid');

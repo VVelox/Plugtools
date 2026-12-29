@@ -144,6 +144,21 @@ is( $entry->get_value('sn'),   'Wonderland',        'sn round-trips' );
 
 ( $ret, $err ) = pt_try( sub { $pt->deleteNetgroup( { group => 'webservers' } ) } );
 is( $err, '', 'deleteNetgroup works against slapd' );
+# Not being able to look for other users of the primary group must not be taken
+# as there being none, so nothing may be removed.
+{
+	my $real_search = \&Net::LDAP::search;
+	no warnings 'redefine';
+	local *Net::LDAP::search = sub {
+		my ( $ldap, %search ) = @_;
+		$search{base} = 'ou=nosuchbase,dc=example,dc=com' if $search{filter} =~ /posixAccount.*gidNumber=/;
+		return $real_search->( $ldap, %search );
+	};
+	( $ret, $err ) = pt_try( sub { $pt->deleteUser( { user => 'alice' } ) } );
+	is( $pt->error, 37, 'deleteUser fails if it can not look for other users of the group' );
+}
+ok( $pt->isLDAPuser('alice') && $pt->isLDAPgroup('devs'), 'and neither the user or group was removed' );
+
 ( $ret, $err ) = pt_try( sub { $pt->deleteUser( { user => 'alice' } ) } );
 is( $err, '', 'deleteUser works against slapd' );
 
