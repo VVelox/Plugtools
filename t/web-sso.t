@@ -4408,7 +4408,10 @@ $t->post_ok( '/sso/consent', form => { decision => 'allow', remember => 1 } )->s
 $t->get_ok('/sso/consents')
 	->status_is(200)
 	->content_like( qr/Test Application/, 'the remembered client is listed' )
-	->content_like( qr/openid/,           'with the scopes it was granted' );
+	->content_like( qr/openid/,           'with the scopes it was granted' )
+	# HTML escaping is undone before an inline handler runs, so a client name
+	# placed in one would be executed as script.
+	->element_exists_not( 'form[onsubmit*="Test Application"]', 'the client name is kept out of the inline handler' );
 
 # Remembered means the next request is answered without the consent screen.
 $t->get_ok("$ro_base+profile&state=cm2")
