@@ -168,13 +168,14 @@ See [Sukkal](Sukkal.md) for what these govern.
 
 | key                          | default                        | what                                             |
 |------------------------------|--------------------------------|---------------------------------------------------|
-| `ssoIssuer`                  | empty                          | public base URL of the provider; set it in production |
+| `ssoIssuer`                  | empty                          | public base URL of the provider; **required in production**, the app refuses to start without it |
 | `ssoCodeLifetime`            | `600`                          | authorization code lifetime, seconds             |
 | `ssoTokenLifetime`           | `3600`                         | access token lifetime, seconds                   |
 | `ssoIdTokenLifetime`         | `ssoTokenLifetime`             | ID token lifetime, seconds                       |
 | `ssoRefreshTokenLifetime`    | `2592000`                      | refresh token lifetime, seconds (30 days)        |
 | `ssoConsentLifetime`         | `0`                            | durable consent lifetime; `0` = indefinite       |
-| `ssoRequirePkce`             | `1`                            | demand S256 PKCE of public clients               |
+| `ssoRequirePkce`             | `1`                            | demand PKCE of public clients (S256 is the only method accepted from anyone) |
+| `ssoSubjectAttribute`        | `entryUUID`                    | LDAP attribute published as the `sub` claim; `uid` publishes usernames instead |
 | `ssoStorageBackend`          | `SQLite`                       | grant store backend                              |
 | `ssoStoragePath`             | `/var/db/nisaba/websso.sqlite` | grant store location                             |
 | `ssoStorageCleanupInterval`  | `300`                          | seconds between expired-grant sweeps; `0` = off  |

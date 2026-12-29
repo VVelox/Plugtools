@@ -2,12 +2,12 @@ package App::Nisaba::WebSSO::Controller::SSO;
 
 use Mojo::Base 'Mojolicious::Controller';
 use Mojo::URL;
-use Mojo::Util   qw(b64_encode b64_decode url_unescape);
+use Mojo::Util   qw(url_unescape);
 use Mojo::JSON   qw(decode_json);
 use MIME::Base64 ();
 use Digest::SHA  qw(sha256);
 use Crypt::PK::RSA;
-use App::Nisaba::WebUtil qw(secure_compare random_b64url b64url_encode b64url_decode);
+use App::Nisaba::WebUtil qw(secure_compare random_b64url b64url_encode b64url_decode client_secret_matches);
 use App::Nisaba::WebCSRF ();
 
 # --------------------------------------------------------------------------- #
@@ -146,7 +146,7 @@ sub discovery {
 			introspection_endpoint_auth_methods_supported => [ 'client_secret_basic', 'client_secret_post' ],
 			subject_types_supported                       => ['public'],
 			jwks_uri                                      => "$issuer/jwks",
-			id_token_signing_alg_values_supported         => [ 'RS256',  'HS256' ],
+			id_token_signing_alg_values_supported         => ['RS256'],
 			scopes_supported                              => [ 'openid', 'profile', 'email', 'phone', 'address' ],
 			token_endpoint_auth_methods_supported         => [ 'client_secret_basic', 'client_secret_post', 'none', ],
 			claims_supported                              => [
@@ -167,6 +167,11 @@ sub discovery {
 			request_parameter_supported     => Mojo::JSON->false,
 			request_uri_parameter_supported => Mojo::JSON->false,
 			claims_parameter_supported      => Mojo::JSON->false,
+
+			# RFC 9207: every authorization response names the issuer, so a
+			# relying party talking to several providers can tell which one
+			# answered and cannot be fed a code from a different one.
+			authorization_response_iss_parameter_supported => Mojo::JSON->true,
 		}
 	);
 } ## end sub discovery
@@ -202,8 +207,54 @@ sub jwks {
 # Authorization endpoint
 # --------------------------------------------------------------------------- #
 
+# The first of the named parameters that was supplied more than once.
+#
+# RFC 6749 Section 3.1 forbids a repeated request parameter, and both endpoints
+# refuse rather than pick one: Mojolicious' param() returns the last value, so
+# a request carrying redirect_uri twice is read one way here and possibly the
+# other way by a proxy, a log pipeline or a WAF in front of it. That
+# disagreement is the whole of a parameter-pollution attack.
+#
+# Args:
+#   $c     - the controller, for parameter access
+#   @names - the parameter names to check
+#
+# Returns the name of the first parameter with more than one value, or undef
+# when every one of them appeared at most once. Only names in @names are
+# checked; unknown parameters are ignored, as elsewhere.
+#
+#   my $dup = _first_duplicated_param( $self, qw(client_id redirect_uri) );
+sub _first_duplicated_param {
+	my ( $c, @names ) = @_;
+	for my $name (@names) {
+		return $name if @{ $c->every_param($name) } > 1;
+	}
+	return undef;
+}
+
 sub authorize {
 	my $self = shift;
+
+	# RFC 6749 Section 3.1: a request parameter MUST NOT appear more than once.
+	# param() quietly returns the last of a repeated pair, which is how
+	# parameter-pollution attacks work: whichever component reads the *first*
+	# value — a proxy, a log pipeline, a WAF — and whichever reads the last
+	# disagree about what was requested. Refusing the request is the only
+	# answer that leaves no such gap.
+	my $duplicated = _first_duplicated_param(
+		$self,
+		qw(client_id redirect_uri response_type response_mode scope state nonce
+			code_challenge code_challenge_method prompt max_age
+			id_token_hint login_hint request request_uri claims)
+	);
+	if ( defined $duplicated ) {
+		return $self->render(
+			template          => 'sso/error',
+			layout            => 'sso',
+			error_title       => 'Malformed Request',
+			error_description => "The parameter '$duplicated' appears more than once.",
+		);
+	}
 
 	# Validate required parameters
 	my $client_id     = $self->param('client_id')     // '';
@@ -294,7 +345,7 @@ sub authorize {
 	}
 
 	# Scope must include openid
-	my @scopes = split /\s+/, $scope;
+	my @scopes = split ' ', $scope;
 	unless ( grep { $_ eq 'openid' } @scopes ) {
 		return $self->_authz_error( $redirect_uri, $state, 'invalid_scope', 'The openid scope is required.' );
 	}
@@ -332,7 +383,7 @@ sub authorize {
 	# prompt (OIDC Core 3.1.2.1). none must stand alone, and this is a
 	# single-account provider so select_account can never be satisfied.
 	my $prompt  = $self->param('prompt') // '';
-	my %prompts = map { $_ => 1 } split /\s+/, $prompt;
+	my %prompts = map { $_ => 1 } split ' ', $prompt;
 	for my $p ( sort keys %prompts ) {
 		unless ( $p eq 'none' || $p eq 'login' || $p eq 'consent' || $p eq 'select_account' ) {
 			return $self->_authz_error( $redirect_uri, $state, 'invalid_request', "Unknown prompt value '$p'." );
@@ -363,13 +414,24 @@ sub authorize {
 			'code_challenge_method requires a code_challenge.' );
 	}
 
-	# RFC 7636 Section 4.3: reject unsupported code_challenge_method
-	if (   $code_challenge ne ''
-		&& $code_challenge_method ne ''
-		&& $code_challenge_method ne 'S256'
-		&& $code_challenge_method ne 'plain' )
-	{
-		return $self->_authz_error( $redirect_uri, $state, 'invalid_request', 'Unsupported code_challenge_method.' );
+	# RFC 7636 Section 4.3: reject unsupported code_challenge_method. Only S256
+	# is supported, which is what discovery advertises. 'plain' sends the
+	# challenge and the verifier as the same value, so anyone who intercepts
+	# the authorization request already holds everything needed to redeem the
+	# code — it defends against nothing, and accepting it while advertising
+	# S256-only would be a lie to any relying party that read the metadata.
+	if ( $code_challenge ne '' && $code_challenge_method ne '' && $code_challenge_method ne 'S256' ) {
+		return $self->_authz_error( $redirect_uri, $state, 'invalid_request',
+			"Unsupported code_challenge_method '$code_challenge_method'; only S256 is supported." );
+	}
+
+	# An absent method defaults to 'plain' (RFC 7636 Section 4.3), which is not
+	# supported: a challenge without an explicit S256 has to be refused rather
+	# than quietly treated as S256, since the client would then compute its
+	# verifier the other way and never be able to redeem the code.
+	if ( $code_challenge ne '' && $code_challenge_method eq '' ) {
+		return $self->_authz_error( $redirect_uri, $state, 'invalid_request',
+			'code_challenge_method=S256 is required when a code_challenge is sent.' );
 	}
 
 	# RFC 7636 Sections 4.1/4.2: a code_challenge is 43-128 characters from
@@ -381,28 +443,39 @@ sub authorize {
 
 	# OAuth 2.1 / RFC 7636: a public client cannot authenticate at the token
 	# endpoint, so PKCE is its only defence against authorization-code
-	# interception — require it, and require S256 specifically ('plain' sends
-	# challenge == verifier, handing an interceptor everything it needs). This is
-	# on by default; an operator may relax it for legacy public clients with
-	# ssoRequirePkce=0 in the config (strongly discouraged).
+	# interception — require it. This is on by default; an operator may relax it
+	# for legacy public clients with ssoRequirePkce=0 in the config (strongly
+	# discouraged). The method itself is already constrained to S256 above.
 	my $require_pkce = $self->pt->{ini}->{''}->{ssoRequirePkce} // $ENV{NISABA_REQUIRE_PKCE} // 1;
 	if ($require_pkce) {
 		my $auth_method = $client_entry->get_value('oidcTokenEndpointAuthMethod') // '';
 		my $has_secret  = ( $client_entry->get_value('oidcClientSecret') // '' ) ne '';
 		my $is_public   = ( $auth_method eq 'none' ) || !$has_secret;
 
-		if ($is_public) {
-			if ( $code_challenge eq '' ) {
-				return $self->_authz_error( $redirect_uri, $state, 'invalid_request',
-					'This client is public and must use PKCE: a code_challenge is required.' );
-			}
-			# An absent method defaults to 'plain' (RFC 7636 4.3); public clients must use S256.
-			if ( ( $code_challenge_method || 'plain' ) ne 'S256' ) {
-				return $self->_authz_error( $redirect_uri, $state, 'invalid_request',
-					'Public clients must use PKCE with code_challenge_method=S256.' );
-			}
-		} ## end if ($is_public)
+		if ( $is_public && $code_challenge eq '' ) {
+			return $self->_authz_error( $redirect_uri, $state, 'invalid_request',
+				'This client is public and must use PKCE: a code_challenge is required.' );
+		}
 	} ## end if ($require_pkce)
+
+	# Only the code flow is served, so a client that did not register the
+	# authorization_code grant has no business here (RFC 6749 Section 4.1.2.1).
+	# Previously only refresh_token was checked, which let a client registered
+	# for neither still walk the whole flow.
+	my %registered_grants = map { $_ => 1 } $client_entry->get_value('oidcGrantType');
+	if ( keys(%registered_grants) && !$registered_grants{authorization_code} ) {
+		return $self->_authz_error( $redirect_uri, $state, 'unauthorized_client',
+			'This client is not registered for the authorization_code grant.' );
+	}
+
+	# oidcResponseType, when registered, is an allow-list of the response types
+	# the client may ask for — 'code' is the only one this provider implements,
+	# so a client registered without it cannot use the endpoint at all.
+	my @registered_response_types = $client_entry->get_value('oidcResponseType');
+	if ( @registered_response_types && !grep { $_ eq 'code' } @registered_response_types ) {
+		return $self->_authz_error( $redirect_uri, $state, 'unauthorized_client',
+			'This client is not registered for response_type=code.' );
+	}
 
 	my %authz = (
 		client_id             => $client_id,
@@ -414,7 +487,28 @@ sub authorize {
 		code_challenge_method => $code_challenge_method,
 		created               => time(),
 	);
-	$authz{max_age} = $max_age + 0 if defined $max_age;
+	# id_token_hint (OIDC Core 3.1.2.1): the End-User the relying party believes
+	# it is re-authenticating. If a different user holds this session, the
+	# request must not be answered as that user — an RP that asked for alice and
+	# silently got bob would attribute bob's data to alice. With prompt=none
+	# there is no way to fix it interactively, so it is login_required;
+	# otherwise the session is set aside and the login screen decides.
+	my $hint_subject;
+	my $hint = $self->param('id_token_hint') // '';
+	if ( $hint ne '' ) {
+		my $hint_info = $self->_verify_id_token_hint($hint);
+		unless ( $hint_info && $hint_info->{verified} ) {
+			return $self->_authz_error( $redirect_uri, $state, 'invalid_request',
+				'id_token_hint could not be verified.' );
+		}
+		$hint_subject = $hint_info->{payload}{sub};
+		unless ( defined $hint_subject && $hint_subject ne '' ) {
+			return $self->_authz_error( $redirect_uri, $state, 'invalid_request', 'id_token_hint carries no subject.' );
+		}
+	} ## end if ( $hint ne '' )
+
+	$authz{max_age}      = $max_age + 0  if defined $max_age;
+	$authz{hint_subject} = $hint_subject if defined $hint_subject;
 	# prompt=login — and max_age=0, which OIDC defines as equivalent — demand
 	# an authentication fresher than this request, even if a session exists.
 	# Taken from created rather than a second call to time() so the two cannot
@@ -655,7 +749,7 @@ sub consent_form {
 		$tos_uri     = $client_entry->get_value('oidcTosURI')     // '';
 	}
 
-	my @scopes = split /\s+/, ( $authz->{scope} // '' );
+	my @scopes = split ' ', ( $authz->{scope} // '' );
 
 	$self->render(
 		template    => 'sso/consent',
@@ -720,6 +814,105 @@ sub consent {
 
 	$self->_issue_code($authz);
 } ## end sub consent
+
+# --------------------------------------------------------------------------- #
+# Consent management
+# --------------------------------------------------------------------------- #
+
+# The durable consents this user has granted, newest grant first.
+#
+# The store hashes its keys, so a user's records cannot be enumerated from it
+# directly. They do not need to be: a consent is filed under (user, client),
+# and the set of clients is the registration list, so asking after each
+# registered client in turn finds every consent the user has — without the
+# store having to give up its key space.
+#
+# Args:
+#   $user - the End-User whose consents to list
+#
+# Returns ( \@consents, $error ), where each consent is
+# { client_id, client_name, scopes => \@scopes, granted_at } and $error is an
+# error string when the client list could not be fetched (in which case the
+# list is empty, and the caller must say so rather than show an empty page —
+# "you have granted nothing" and "we could not look" are very different
+# answers to give someone auditing their account).
+sub _durable_consents {
+	my ( $self, $user ) = @_;
+
+	my $clients;
+	my $error = $self->pt_call( sub { $clients = $self->pt->getOIDCClients } );
+	return ( [], $error ) if $error;
+
+	my @consents;
+	for my $entry ( @{ $clients // [] } ) {
+		my $client_id = $entry->get_value('oidcClientId') // '';
+		next if $client_id eq '';
+
+		my $record = $self->sso_storage->get( 'consent', $self->_consent_key( $user, $client_id ) );
+		next unless $record && ( $record->{scopes} // '' ) ne '';
+
+		push @consents,
+			{
+				client_id   => $client_id,
+				client_name => ( $entry->get_value('oidcClientName') // $client_id ),
+				scopes      => [ sort( split ' ', $record->{scopes} ) ],
+				granted_at  => ( $record->{granted_at} // 0 ),
+			};
+	} ## end for my $entry ( @{ $clients // [] } )
+
+	@consents = sort { $b->{granted_at} <=> $a->{granted_at} || $a->{client_name} cmp $b->{client_name} } @consents;
+
+	return ( \@consents, '' );
+} ## end sub _durable_consents
+
+sub consents {
+	my $self = shift;
+
+	my $user = $self->session('sso_user');
+	unless ($user) {
+		return $self->render(
+			template          => 'sso/error',
+			layout            => 'sso',
+			error_title       => 'Not Signed In',
+			error_description =>
+				'Sign in to an application first, then return here to review what you have granted.',
+		);
+	}
+
+	my ( $consents, $error ) = $self->_durable_consents($user);
+
+	$self->render(
+		template      => 'sso/consents',
+		layout        => 'sso',
+		user          => $user,
+		consents      => $consents,
+		consent_error => $error,
+	);
+} ## end sub consents
+
+sub consent_revoke {
+	my $self = shift;
+
+	my $user = $self->session('sso_user');
+	return $self->redirect_to('sso_consents') unless $user;
+
+	my $client_id = $self->param('client_id') // '';
+	if ( $client_id ne '' ) {
+		# Both copies, or the session would keep waving the request through
+		# until the browser is closed.
+		$self->sso_storage->delete( 'consent', $self->_consent_key( $user, $client_id ) );
+
+		my $session_consents = $self->session('sso_consents');
+		if ( ref $session_consents eq 'HASH' ) {
+			delete $session_consents->{ $self->_consent_key( $user, $client_id ) };
+			$self->session( sso_consents => $session_consents );
+		}
+
+		$self->flash( success => "Access for '$client_id' has been withdrawn." );
+	} ## end if ( $client_id ne '' )
+
+	return $self->redirect_to('sso_consents');
+} ## end sub consent_revoke
 
 # --------------------------------------------------------------------------- #
 # Logout / end-session (OIDC RP-Initiated Logout 1.0)
@@ -795,6 +988,25 @@ sub token {
 	# parameters are deliberately ignored so authorization codes and client
 	# secrets never end up in access or proxy logs.
 	my $params = $self->req->body_params;
+
+	# RFC 6749 Section 3.1: no parameter may appear more than once. See
+	# _first_duplicated_param — the same reasoning applies here, and matters
+	# more: a repeated code or client_secret read one way by a fronting proxy
+	# and the other way here is a credential-confusion bug.
+	for my $name (
+		qw(grant_type code redirect_uri client_id client_secret code_verifier
+		refresh_token scope)
+		)
+	{
+		next unless @{ $params->every_param($name) } > 1;
+		return $self->render(
+			json => {
+				error             => 'invalid_request',
+				error_description => "The parameter '$name' appears more than once."
+			},
+			status => 400,
+		);
+	} ## end for my $name ( qw(grant_type code redirect_uri client_id client_secret code_verifier...))
 
 	my $grant_type = $params->param('grant_type') // '';
 	unless ( $grant_type eq 'authorization_code' || $grant_type eq 'refresh_token' ) {
@@ -897,6 +1109,10 @@ sub _authenticate_client {
 	my $auth_method   = $client_entry->get_value('oidcTokenEndpointAuthMethod') // '';
 	my $stored_secret = $client_entry->get_value('oidcClientSecret')            // '';
 
+	# The stored secret is a salted digest (see client_secret_matches), so the
+	# comparison is against a hash rather than the value itself. Nothing here
+	# ever needs the cleartext — that only became true once HS256, which used
+	# the secret as an HMAC key, was dropped.
 	my $auth_failed;
 	if ( $auth_method eq 'none' ) {
 		$auth_failed = 0;
@@ -904,15 +1120,15 @@ sub _authenticate_client {
 		$auth_failed
 			= $stored_secret eq ''
 			|| !$used_basic
-			|| !secure_compare( $basic_secret // '', $stored_secret );
+			|| !client_secret_matches( $basic_secret // '', $stored_secret );
 	} elsif ( $auth_method eq 'client_secret_post' ) {
 		$auth_failed
 			= $stored_secret eq ''
 			|| $used_basic
-			|| !secure_compare( $body_secret, $stored_secret );
+			|| !client_secret_matches( $body_secret, $stored_secret );
 	} elsif ( $auth_method eq '' ) {
 		my $presented = $used_basic ? ( $basic_secret // '' ) : $body_secret;
-		$auth_failed = ( $stored_secret ne '' ) && !secure_compare( $presented, $stored_secret );
+		$auth_failed = ( $stored_secret ne '' ) && !client_secret_matches( $presented, $stored_secret );
 	} else {
 		$auth_failed = 1;
 	}
@@ -935,6 +1151,21 @@ sub _authenticate_client {
 
 sub _token_authorization_code {
 	my ( $self, $params, $client_id, $client_entry ) = @_;
+
+	# The client registration must allow the grant being used, the same way
+	# _token_refresh checks refresh_token. A registration with no grant types at
+	# all is treated as the default (authorization_code), which is what the
+	# authorization endpoint assumes too.
+	my %grant_types = map { $_ => 1 } $client_entry->get_value('oidcGrantType');
+	if ( keys(%grant_types) && !$grant_types{authorization_code} ) {
+		return $self->render(
+			json => {
+				error             => 'unauthorized_client',
+				error_description => 'Client may not use the authorization_code grant.'
+			},
+			status => 400,
+		);
+	}
 
 	my $code         = $params->param('code')         // '';
 	my $redirect_uri = $params->param('redirect_uri') // '';
@@ -1038,8 +1269,7 @@ sub _token_authorization_code {
 	# tokens issued alongside it (RFC 7009 Section 2.1). Minted for every
 	# grant, not just those that get a refresh token: replay of the
 	# authorization code has to be able to cascade to the access token too.
-	my %grant_types = map { $_ => 1 } $client_entry->get_value('oidcGrantType');
-	my $grant_id    = random_b64url(16);
+	my $grant_id = random_b64url(16);
 
 	# Record the redemption before handing anything out, so a replay that
 	# arrives while this response is still in flight finds the tombstone.
@@ -1163,8 +1393,8 @@ sub _token_refresh {
 	# keeps the original grant, so narrowing one exchange is not permanent.
 	my $scope = $params->param('scope') // '';
 	if ( $scope ne '' ) {
-		my %orig = map { $_ => 1 } split /\s+/, ( $rt_data->{scope} // '' );
-		if ( grep { !$orig{$_} } split /\s+/, $scope ) {
+		my %orig = map { $_ => 1 } split ' ', ( $rt_data->{scope} // '' );
+		if ( grep { !$orig{$_} } split ' ', $scope ) {
 			return $self->render(
 				json   => { error => 'invalid_scope', error_description => 'Scope exceeds the original grant.' },
 				status => 400,
@@ -1443,15 +1673,24 @@ sub introspect {
 
 	return $self->render(
 		json => {
-			active     => Mojo::JSON->true,
-			scope      => ( $data->{scope} // '' ),
-			client_id  => $data->{client_id},
-			username   => $data->{user},
-			sub        => $data->{user},
-			token_type => ( $kind eq 'refresh' ? 'refresh_token' : 'Bearer' ),
-			iat        => ( $issued_at + 0 ),
-			exp        => ( $expires_at + 0 ),
-			iss        => $self->sso_issuer,
+			active    => Mojo::JSON->true,
+			scope     => ( $data->{scope} // '' ),
+			client_id => $data->{client_id},
+			username  => $data->{user},
+			# The published subject, matching what the ID token carried, so a
+			# resource server can line the two up. username stays the login name.
+			sub => ( $self->_subject_for( $data->{user} ) // $data->{user} ),
+			# RFC 7662 Section 2.2: token_type is the OAuth 2.0 token type from
+			# RFC 6749 Section 7.1 — how the token is presented to a resource
+			# server — not which kind of token this is. A refresh token is
+			# never presented to a resource server at all, so it has none to
+			# report; a caller tells the two apart by whether the field is
+			# there, and by the scope it was issued with.
+			( $kind eq 'refresh' ? () : ( token_type => 'Bearer' ) ),
+			aud => $data->{client_id},
+			iat => ( $issued_at + 0 ),
+			exp => ( $expires_at + 0 ),
+			iss => $self->sso_issuer,
 		}
 	);
 } ## end sub introspect
@@ -1463,13 +1702,34 @@ sub introspect {
 sub userinfo {
 	my $self = shift;
 
-	# Extract bearer token
+	# Extract the bearer token. The Authorization header is what OIDC Core
+	# Section 5.3.1 asks for; the form-encoded body (RFC 6750 Section 2.2) is
+	# accepted as well, because a POST to UserInfo is defined to carry it that
+	# way. The URI query form (RFC 6750 Section 2.3) is deliberately not
+	# accepted: it writes bearer tokens into access logs, proxy logs and
+	# Referer headers, and RFC 6750 itself says not to use it unless the other
+	# two are impossible.
+	# A token in the query string is refused by name — before anything else, so
+	# the relying party is told what is wrong rather than left with an
+	# unexplained 401 about a token it did in fact send.
+	if ( ( $self->req->url->query->param('access_token') // '' ) ne '' ) {
+		$self->res->headers->www_authenticate('Bearer error="invalid_request"');
+		return $self->render(
+			json => {
+				error             => 'invalid_request',
+				error_description => 'Pass the access token in the Authorization header or the request body, '
+					. 'not the query string (RFC 6750 Section 2.3).'
+			},
+			status => 400,
+		);
+	} ## end if ( ( $self->req->url->query->param('access_token'...)))
+
 	my $token;
 	my $auth = $self->req->headers->authorization // '';
 	if ( $auth =~ /^Bearer\s+(.+)$/i ) {
 		$token = $1;
 	} else {
-		$token = $self->param('access_token') // '';
+		$token = $self->req->body_params->param('access_token') // '';
 	}
 
 	unless ($token) {
@@ -1525,6 +1785,22 @@ sub userinfo {
 
 	my $user   = $token_data->{user};
 	my %scopes = map { $_ => 1 } split ' ', ( $token_data->{scope} // '' );
+
+	# OIDC Core Section 5.3: UserInfo answers to an access token obtained with
+	# the openid scope. A token from some other grant is a valid token, just
+	# not one that entitles the caller to identity claims (RFC 6750 Section
+	# 3.1 makes that insufficient_scope, with a 403).
+	unless ( $scopes{openid} ) {
+		$self->res->headers->www_authenticate(
+			'Bearer error="insufficient_scope", error_description="The openid scope is required", scope="openid"');
+		return $self->render(
+			json => {
+				error             => 'insufficient_scope',
+				error_description => 'This access token was not issued with the openid scope.'
+			},
+			status => 403,
+		);
+	} ## end unless ( $scopes{openid} )
 
 	# Build claims
 	my ( $claims, $claims_error ) = $self->_build_userinfo_claims( $user, \%scopes );
@@ -1590,6 +1866,15 @@ sub _authz_auth_ok {
 	# max_age=0, which OIDC Core defines as equivalent to prompt=login, could
 	# never complete at all. The RP can still enforce a stricter reading: the
 	# ID token always carries auth_time.
+	# id_token_hint names the End-User the relying party expects. A session
+	# belonging to someone else cannot satisfy the request no matter how fresh
+	# it is (OIDC Core 3.1.2.1), so this is checked before the freshness
+	# shortcut below rather than after it.
+	if ( defined $authz->{hint_subject} ) {
+		my $subject = $self->_subject_for( $self->session('sso_user') );
+		return 0 unless defined $subject && $subject eq $authz->{hint_subject};
+	}
+
 	my $requested_at = $authz->{created};
 	return 1 if defined $requested_at && $auth_time >= $requested_at;
 
@@ -1694,6 +1979,14 @@ sub _issue_code {
 	my $url = Mojo::URL->new( $authz->{redirect_uri} );
 	$url->query->merge( code  => $code );
 	$url->query->merge( state => $authz->{state} ) if ( $authz->{state} // '' ) ne '';
+
+	# RFC 9207: name the issuer in the response so a relying party talking to
+	# several providers can tell which one answered. Without it, an attacker
+	# running one of those providers can feed a code from theirs into the
+	# victim provider's callback and have the RP redeem it at the wrong
+	# endpoint (the mix-up attack). Discovery advertises this.
+	$url->query->merge( iss => $self->sso_issuer );
+
 	return $self->redirect_to($url);
 } ## end sub _issue_code
 
@@ -1713,6 +2006,11 @@ sub _authz_error {
 	$url->query->merge( error             => $error );
 	$url->query->merge( error_description => $description ) if $description;
 	$url->query->merge( state             => $state )       if $state && $state ne '';
+
+	# RFC 9207 Section 2: the issuer goes on error responses too, so a relying
+	# party can attribute the failure to the right provider.
+	$url->query->merge( iss => $self->sso_issuer );
+
 	$self->redirect_to($url);
 } ## end sub _authz_error
 
@@ -1742,8 +2040,12 @@ sub _verify_id_token_hint {
 	eval { $client_entry = $self->pt->getOIDCClientEntry( { clientId => $aud } ) };
 	return undef unless $client_entry;
 
-	# Verify the signature with the client's configured algorithm. An unsigned
-	# (alg=none) hint can identify the client but is never treated as verified.
+	# RS256 is the only algorithm this provider signs with, so it is the only
+	# one a hint of ours can carry. A header naming anything else — alg=none,
+	# or HS256 from back when that was offered — is not verified at all, not
+	# even retried as RS256: the signature covers the header, so it could never
+	# match anyway. An unverified hint can still identify the client; it just
+	# never authorizes anything on its own.
 	my $alg           = $header->{alg} // 'none';
 	my $signing_input = $parts[0] . '.' . $parts[1];
 	my $sig           = @parts >= 3 ? b64url_decode( $parts[2] ) : '';
@@ -1766,13 +2068,7 @@ sub _verify_id_token_hint {
 				}
 			}
 		} ## end if ($material)
-	} elsif ( $alg eq 'HS256' ) {
-		my $secret = $client_entry->get_value('oidcClientSecret') // '';
-		if ( $secret ne '' ) {
-			require Digest::SHA;
-			$verified = 1 if secure_compare( $sig, Digest::SHA::hmac_sha256( $signing_input, $secret ) );
-		}
-	}
+	} ## end if ( $alg eq 'RS256' )
 
 	return {
 		client_id    => $aud,
@@ -1796,10 +2092,12 @@ sub _logout_hint_authorizes {
 		&& $client_id_param ne ''
 		&& $client_id_param ne $info->{client_id};
 	my $session_user = $self->session('sso_user');
-	return 0
-		if defined $session_user
-		&& $session_user ne ''
-		&& ( $info->{payload}{sub} // '' ) ne $session_user;
+	if ( defined $session_user && $session_user ne '' ) {
+		# The hint carries the published subject, which is not the username —
+		# see _subject_for.
+		my $subject = $self->_subject_for($session_user);
+		return 0 unless defined $subject && ( $info->{payload}{sub} // '' ) eq $subject;
+	}
 	return 1;
 } ## end sub _logout_hint_authorizes
 
@@ -1835,6 +2133,59 @@ sub _perform_logout {
 	return $self->render( template => 'sso/logout', layout => 'sso' );
 } ## end sub _perform_logout
 
+# The value published as the OIDC subject (the `sub` claim) for a user.
+#
+# OIDC Core Section 2 requires a subject that is never reassigned: relying
+# parties key their local accounts on it, so if a deleted username can later be
+# handed to somebody else, the new holder silently inherits every account the
+# old one had, at every relying party. Usernames get recycled; the directory's
+# entryUUID does not.
+#
+# Which attribute to publish is ssoSubjectAttribute, defaulting to entryUUID.
+# Setting it to uid restores usernames as subjects, which is friendlier to read
+# and to migrate to, at the cost of that hazard.
+#
+# Args:
+#   $user - the LDAP username, as carried in the session and in grant records.
+#           This stays the internal identity everywhere else; only what is
+#           published to relying parties changes.
+#
+# Returns the subject string, or undef when the user or the configured
+# attribute cannot be resolved. Callers must fail rather than substitute
+# something: a wrong `sub` mixes up accounts at the relying party, which is
+# exactly the failure this is here to prevent.
+#
+# The lookup asks for the attribute by name, because entryUUID is operational
+# and a directory does not return it otherwise. It is not folded into the
+# caller's own getUserEntry call: those take the server's default attribute
+# set, and naming attributes there would change what every other caller sees.
+# The result is cached for the request, so the extra search happens once
+# however many times this is called.
+#
+#   my $subject = $self->_subject_for('alice');
+#   # 'f81d4fae-7dec-11d0-a765-00a0c91e6bf6', or 'alice' with ssoSubjectAttribute=uid
+sub _subject_for {
+	my ( $self, $user ) = @_;
+
+	return undef unless defined $user && $user ne '';
+
+	my $attribute = $self->pt->{ini}->{''}->{ssoSubjectAttribute} // 'entryUUID';
+	return $user if lc($attribute) eq 'uid';
+
+	my $cache = $self->stash('sso_subject_cache') || {};
+	return $cache->{$user} if exists $cache->{$user};
+
+	my $entry;
+	$self->pt_call( sub { $entry = $self->pt->getUserEntry( { user => $user, attrs => [ '*', $attribute ] } ) } );
+	my $subject = $entry ? $entry->get_value($attribute) : undef;
+	undef $subject if defined $subject && $subject eq '';
+
+	$cache->{$user} = $subject;
+	$self->stash( sso_subject_cache => $cache );
+
+	return $subject;
+} ## end sub _subject_for
+
 sub _build_id_token {
 	my ( $self, $user, $client_id, $nonce, $scope, $auth_time, $client_entry ) = @_;
 
@@ -1845,10 +2196,17 @@ sub _build_id_token {
 	# token's (ssoIdTokenLifetime); it falls back to ssoTokenLifetime.
 	my $lifetime = $self->pt->{ini}->{''}->{ssoIdTokenLifetime} // $self->pt->{ini}->{''}->{ssoTokenLifetime} // 3600;
 
+	# The subject is the never-reassigned identifier, not the username — see
+	# _subject_for. Unresolvable means no token: the caller turns undef into a
+	# server_error, which is the right answer to a provider that cannot say
+	# who the user is.
+	my $subject = $self->_subject_for($user);
+	return undef unless defined $subject;
+
 	# JWT payload
 	my %payload = (
 		iss => $issuer,
-		sub => $user,
+		sub => $subject,
 		aud => $client_id,
 		iat => $now,
 		exp => $now + $lifetime,
@@ -1861,7 +2219,7 @@ sub _build_id_token {
 	$payload{auth_time} = ( defined $auth_time ? $auth_time : $now ) + 0;
 
 	# Add claims based on scope
-	my %scopes = map { $_ => 1 } split /\s+/, ( $scope // '' );
+	my %scopes = map { $_ => 1 } split ' ', ( $scope // '' );
 	if ( $scopes{profile} || $scopes{email} ) {
 		my $entry;
 		$self->pt_call( sub { $entry = $self->pt->getUserEntry( { user => $user } ) } );
@@ -1897,25 +2255,20 @@ sub _build_id_token {
 		# NOT downgrade to none. The token endpoint turns this into a
 		# server_error, which is the honest answer to an unprovisioned OP.
 		return undef;
-	} elsif ( $alg eq 'HS256' ) {
-		# Sign with the client secret using HMAC-SHA256
-		my $secret = $client_entry->get_value('oidcClientSecret') // '';
-		if ( $secret ne '' ) {
-			my $header        = b64url_encode('{"alg":"HS256","typ":"JWT"}');
-			my $signing_input = "$header.$body";
-			require Digest::SHA;
-			my $sig     = Digest::SHA::hmac_sha256( $signing_input, $secret );
-			my $sig_b64 = b64url_encode($sig);
-			return "$signing_input.$sig_b64";
-		}
+	} ## end if ( $alg eq 'RS256' )
 
-		# Client requires HS256 but has no secret: do NOT downgrade to none.
-		return undef;
-	} ## end elsif ( $alg eq 'HS256' )
-
-	# 'none' (unsigned) or any unknown/unsupported algorithm: refuse to issue
-	# a token rather than emit an unsigned or downgraded one. The token
-	# endpoint turns this undef into a server_error.
+	# RS256 is the only algorithm served. 'none' (unsigned), HS256, and
+	# anything else all end here: refuse to issue rather than emit a token
+	# signed some other way. The token endpoint turns this undef into a
+	# server_error.
+	#
+	# HS256 used to be offered, signing with the client secret. It was dropped
+	# because it made the secret a symmetric key: the relying party could mint
+	# ID tokens indistinguishable from ours for its own audience, the secret
+	# could not be stored hashed, and having two algorithms with two key types
+	# is what made algorithm confusion reachable in the first place. Every
+	# relying party doing the code flow already reaches /token, so it can reach
+	# /jwks; nothing that could use HS256 was unable to use RS256.
 	return undef;
 } ## end sub _build_id_token
 
@@ -1951,7 +2304,12 @@ sub _build_userinfo_claims {
 		return ( undef, ( ( $self->pt->error // 0 ) == 17 ) ? 'not_found' : 'unavailable' );
 	}
 
-	my %claims = ( sub => $user, $self->_claims_for_scopes( $entry, $user, $scopes, extended => 1 ) );
+	# Must be the same subject the ID token carried, or the relying party
+	# cannot match the two (OIDC Core 5.3.2).
+	my $subject = $self->_subject_for($user);
+	return ( undef, 'unavailable' ) unless defined $subject;
+
+	my %claims = ( sub => $subject, $self->_claims_for_scopes( $entry, $user, $scopes, extended => 1 ) );
 
 	return ( \%claims, '' );
 } ## end sub _build_userinfo_claims

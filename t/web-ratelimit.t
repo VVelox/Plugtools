@@ -152,7 +152,7 @@ SKIP: {
 # grant store is even consulted.
 
 SKIP: {
-	eval { require App::Nisaba::WebSSO; require App::Nisaba::WebSSO::Storage; 1 }
+	eval { require App::Nisaba::WebSSO; require App::Nisaba::WebSSO::Storage; require Crypt::PK::RSA; 1 }
 		or skip( "WebSSO unavailable: $@", 30 );
 
 	# Minimal Net::LDAP::Entry stand-in for a registered OIDC client.
@@ -174,7 +174,23 @@ SKIP: {
 		oidcClientId                 => 'goodclient',
 		oidcClientSecret             => 'good-secret',
 		oidcTokenEndpointAuthMethod  => 'client_secret_post',
-		oidcIdTokenSignedResponseAlg => 'HS256',
+		oidcIdTokenSignedResponseAlg => 'RS256',
+	);
+
+	# ID tokens are signed with the provider's key, so a successful exchange
+	# needs one to exist.
+	my $provider_rsa = Crypt::PK::RSA->new;
+	$provider_rsa->generate_key( 256, 65537 );
+	my $provider_jwk = Mojo::JSON::decode_json( $provider_rsa->export_key_jwk('private') );
+	$provider_jwk->{kid} = 'ratelimit-kid';
+	my $provider_entry
+		= FakeSSOEntry->new( oidcProviderJwks => Mojo::JSON::encode_json( { keys => [$provider_jwk] } ) );
+
+	# The user the seeded codes below belong to. entryUUID is what the provider
+	# publishes as `sub`, so a token exchange cannot complete without it.
+	my $good_user = FakeSSOEntry->new(
+		uid       => 'alice',
+		entryUUID => 'e7a1c0de-0000-4000-8000-00000000a11c',
 	);
 
 	my $build_sso = sub {
@@ -192,6 +208,12 @@ SKIP: {
 				return $good_entry if ( $a->{clientId} // '' ) eq 'goodclient';
 				return undef;
 			},
+			getUserEntry => sub {
+				my ( $s, $a ) = @_;
+				return $good_user if ( $a->{user} // '' ) eq 'alice';
+				return undef;
+			},
+			getOIDCProviderEntry => sub { return $provider_entry },
 		);
 		$t->app->helper( pt => sub { $fake } );
 
@@ -220,7 +242,7 @@ SKIP: {
 	# ...the fourth is throttled before touching the grant store.
 	$t->post_ok( '/token', form => {%req} )
 		->status_is(429)
-		->json_is( '/error' => 'too_many_requests', 'token endpoint throttles after repeated failures' )
+		->json_is( '/error' => 'slow_down', 'token endpoint throttles after repeated failures' )
 		->header_exists( 'Retry-After', '429 carries a Retry-After header' );
 
 	# A different client_id from the same IP has its own bucket.

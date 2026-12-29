@@ -77,7 +77,7 @@ my $client_confidential = FakeEntry->new(
 	oidcClientId                 => 'secretapp',
 	oidcClientName               => 'Secret App',
 	oidcClientSecret             => 's3cret',
-	oidcIdTokenSignedResponseAlg => 'HS256',
+	oidcIdTokenSignedResponseAlg => 'RS256',
 	oidcRedirectURI              => ['https://secretapp.example.com/callback'],
 	oidcScope                    => [ 'openid',             'profile' ],
 	oidcGrantType                => [ 'authorization_code', 'refresh_token' ],
@@ -102,9 +102,16 @@ my $client_none = FakeEntry->new(
 
 # ── Fake user entry ──────────────────────────────────────────────────────────
 
+# The `sub` claim is the directory's entryUUID, not the username: OIDC Core 2
+# requires a subject that is never reassigned, and usernames get recycled.
+# ssoSubjectAttribute=uid restores usernames for anyone who wants them.
+my $ALICE_SUB = 'e7a1c0de-0000-4000-8000-00000000a11c';
+my $BOB_SUB   = 'b0b0b0b0-0000-4000-8000-00000000b0b0';
+
 my $usr_alice = FakeEntry->new(
 	_dn                     => 'uid=alice,ou=users,dc=example,dc=com',
 	uid                     => 'alice',
+	entryUUID               => $ALICE_SUB,
 	uidNumber               => '1000',
 	gidNumber               => '1000',
 	homeDirectory           => '/home/alice',
@@ -464,7 +471,7 @@ like( $id_token, qr/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/, 'id_token
 my @jwt_parts   = split /\./, $id_token;
 my $jwt_payload = decode_json( MIME::Base64::decode_base64( $jwt_parts[1] ) );
 is( $jwt_payload->{iss},   'http://localhost', 'id_token iss correct' );
-is( $jwt_payload->{sub},   'alice',            'id_token sub correct' );
+is( $jwt_payload->{sub},   $ALICE_SUB,         'id_token sub correct' );
 is( $jwt_payload->{aud},   'testapp',          'id_token aud correct' );
 is( $jwt_payload->{nonce}, 'nonce1',           'id_token nonce correct' );
 ok( defined $jwt_payload->{iat},       'id_token has iat' );
@@ -476,7 +483,7 @@ is( $jwt_payload->{email}, 'alice@example.com', 'id_token has email' );
 # Step 5: UserInfo with Bearer token
 $t->get_ok( '/userinfo', { Authorization => "Bearer $access_token" } )
 	->status_is(200)
-	->json_is( '/sub'                => 'alice' )
+	->json_is( '/sub'                => $ALICE_SUB )
 	->json_is( '/name'               => 'Alice Wonderland' )
 	->json_is( '/given_name'         => 'Alice' )
 	->json_is( '/family_name'        => 'Wonderland' )
@@ -679,7 +686,11 @@ $t->post_ok(
 	}
 )->status_is(400)->json_like( '/error_description' => qr/code_verifier/, 'missing code_verifier fails' );
 
-# ── PKCE: plain method ──────────────────────────────────────────────────────
+# ── PKCE: plain is refused ──────────────────────────────────────────────────
+# plain sends the challenge and the verifier as the same value, so anyone who
+# intercepts the authorization request already holds what is needed to redeem
+# the code — it defends against nothing. Discovery advertises S256 only, and
+# the authorization endpoint agrees.
 
 $t->reset_session;
 _install_stubs( $t->app );
@@ -689,21 +700,19 @@ my $plain_verifier = 'my-plain-verifier-string-that-is-long-enough-to-satisfy-rf
 
 $t->get_ok(
 	"/authorize?client_id=testapp&redirect_uri=https://testapp.example.com/callback&response_type=code&scope=openid&state=pkce4&code_challenge=$plain_verifier&code_challenge_method=plain"
-)->status_is(302);
-$t->post_ok( '/sso/login',   form => { user     => 'alice', pass => 'correct' } )->status_is(302);
-$t->post_ok( '/sso/consent', form => { decision => 'allow' } )->status_is(302);
-my $pkce_code4 = Mojo::URL->new( $t->tx->res->headers->location )->query->param('code');
+	)
+	->status_is(302)
+	->header_like( Location => qr/error=invalid_request/, 'code_challenge_method=plain is refused' )
+	->header_like( Location => qr/S256/,                  'the refusal names the supported method' );
 
-$t->post_ok(
-	'/token',
-	form => {
-		grant_type    => 'authorization_code',
-		code          => $pkce_code4,
-		client_id     => 'testapp',
-		redirect_uri  => 'https://testapp.example.com/callback',
-		code_verifier => $plain_verifier,
-	}
-)->status_is(200)->json_has( '/access_token', 'PKCE plain method succeeds' );
+# A challenge with no method at all defaults to plain (RFC 7636 4.3), so it is
+# refused too rather than quietly reinterpreted as S256 — the client would
+# compute its verifier the other way and never be able to redeem the code.
+$t->get_ok(
+	"/authorize?client_id=testapp&redirect_uri=https://testapp.example.com/callback&response_type=code&scope=openid&state=pkce5&code_challenge=$plain_verifier"
+	)
+	->status_is(302)
+	->header_like( Location => qr/error=invalid_request/, 'a code_challenge with no method is refused' );
 
 # ── UserInfo: no token → 401 ────────────────────────────────────────────────
 
@@ -743,7 +752,7 @@ my $phone_token = $t->tx->res->json->{access_token};
 
 $t->get_ok( '/userinfo', { Authorization => "Bearer $phone_token" } )
 	->status_is(200)
-	->json_is( '/sub'          => 'alice' )
+	->json_is( '/sub'          => $ALICE_SUB )
 	->json_is( '/phone_number' => '+1-555-0100' );
 
 my $phone_info = $t->tx->res->json;
@@ -941,7 +950,7 @@ $t->post_ok(
 )->status_is(200);
 my $min_token = $t->tx->res->json->{access_token};
 
-$t->get_ok( '/userinfo', { Authorization => "Bearer $min_token" } )->status_is(200)->json_is( '/sub' => 'alice' );
+$t->get_ok( '/userinfo', { Authorization => "Bearer $min_token" } )->status_is(200)->json_is( '/sub' => $ALICE_SUB );
 
 my $min_info = $t->tx->res->json;
 ok( !exists $min_info->{name},         'openid-only: no name' );
@@ -1029,7 +1038,7 @@ is( $rs256_header->{kid}, 'test-rs256-kid', 'RS256 header has correct kid' );
 # Verify payload claims
 my $rs256_payload = Mojo::JSON::decode_json( MIME::Base64::decode_base64( $rs256_parts[1] ) );
 is( $rs256_payload->{iss},   'http://localhost',  'RS256 id_token iss correct' );
-is( $rs256_payload->{sub},   'alice',             'RS256 id_token sub correct' );
+is( $rs256_payload->{sub},   $ALICE_SUB,          'RS256 id_token sub correct' );
 is( $rs256_payload->{aud},   'rs256app',          'RS256 id_token aud correct' );
 is( $rs256_payload->{nonce}, 'rsnonce1',          'RS256 id_token nonce correct' );
 is( $rs256_payload->{name},  'Alice Wonderland',  'RS256 id_token has profile name' );
@@ -1081,7 +1090,12 @@ $jwks_verify_rsa->import_key($pub_jwk);
 ok( $jwks_verify_rsa->verify_message( $rs256_sig_bytes, $rs256_signing_input, 'SHA256', 'v1.5' ),
 	'RS256 signature verifies with JWKS endpoint public key' );
 
-# ── HS256 ID token signing ──────────────────────────────────────────────────
+# ── HS256 is refused ────────────────────────────────────────────────────────
+# HS256 signed ID tokens with the client secret, which made that secret a
+# symmetric key: the relying party could mint tokens indistinguishable from
+# ours for its own audience, the secret could not be stored hashed, and having
+# two algorithms with two key types is what made algorithm confusion reachable.
+# An entry registered for it can still exist in LDAP, and must fail closed.
 
 my $hs256_secret = 'super-secret-hmac-key-for-testing-hs256';
 
@@ -1112,6 +1126,11 @@ _install_stubs(
 	},
 );
 
+# Discovery no longer offers it.
+$t->get_ok('/.well-known/openid-configuration')->status_is(200);
+is_deeply( $t->tx->res->json->{id_token_signing_alg_values_supported},
+	['RS256'], 'discovery advertises RS256 as the only signing algorithm' );
+
 $t->get_ok(
 	'/authorize?client_id=hs256app&redirect_uri=https://hs256app.example.com/callback&response_type=code&scope=openid+profile+email&state=hs1&nonce=hsnonce1'
 )->status_is(302);
@@ -1128,39 +1147,11 @@ $t->post_ok(
 		code         => $hs256_code,
 		redirect_uri => 'https://hs256app.example.com/callback',
 	}
-)->status_is(200)->json_has('/id_token');
+)->status_is(500)->json_is( '/error' => 'server_error', 'a client registered for HS256 gets no token at all' );
 
-my $hs256_id_token = $t->tx->res->json->{id_token};
-
-# HS256 JWT must have three non-empty parts
-my @hs256_parts = split /\./, $hs256_id_token;
-is( scalar @hs256_parts, 3, 'HS256 id_token has 3 parts' );
-ok( length( $hs256_parts[2] ) > 0, 'HS256 id_token has non-empty signature' );
-
-# Verify header
-my $hs256_header = Mojo::JSON::decode_json( MIME::Base64::decode_base64( $hs256_parts[0] ) );
-is( $hs256_header->{alg}, 'HS256', 'HS256 header alg is HS256' );
-is( $hs256_header->{typ}, 'JWT',   'HS256 header typ is JWT' );
-
-# Verify payload claims
-my $hs256_payload = Mojo::JSON::decode_json( MIME::Base64::decode_base64( $hs256_parts[1] ) );
-is( $hs256_payload->{iss},   'http://localhost',  'HS256 id_token iss correct' );
-is( $hs256_payload->{sub},   'alice',             'HS256 id_token sub correct' );
-is( $hs256_payload->{aud},   'hs256app',          'HS256 id_token aud correct' );
-is( $hs256_payload->{nonce}, 'hsnonce1',          'HS256 id_token nonce correct' );
-is( $hs256_payload->{name},  'Alice Wonderland',  'HS256 id_token has profile name' );
-is( $hs256_payload->{email}, 'alice@example.com', 'HS256 id_token has email' );
-
-# Verify the HMAC-SHA256 signature using the client secret
-my $hs256_signing_input = "$hs256_parts[0].$hs256_parts[1]";
-my $hs256_expected_sig  = Digest::SHA::hmac_sha256( $hs256_signing_input, $hs256_secret );
-my $hs256_actual_sig    = _b64url_decode( $hs256_parts[2] );
-is( $hs256_actual_sig, $hs256_expected_sig, 'HS256 signature matches HMAC-SHA256 with client secret' );
-
-# ── HS256: wrong secret does not verify ─────────────────────────────────────
-
-my $hs256_wrong_sig = Digest::SHA::hmac_sha256( $hs256_signing_input, 'wrong-secret' );
-isnt( $hs256_actual_sig, $hs256_wrong_sig, 'HS256 signature does not match with wrong secret' );
+# No downgrade: nothing was issued, signed some other way or unsigned.
+$t->json_hasnt( '/id_token',     'and no id_token is emitted' );
+$t->json_hasnt( '/access_token', 'and no access token is left behind' );
 
 # ── Authorization code expiration ───────────────────────────────────────────
 
@@ -1234,7 +1225,7 @@ my $tokexp_token = $t->tx->res->json->{access_token};
 # Verify the token works first
 $t->get_ok( '/userinfo', { Authorization => "Bearer $tokexp_token" } )
 	->status_is(200)
-	->json_is( '/sub' => 'alice', 'token works before expiry' );
+	->json_is( '/sub' => $ALICE_SUB, 'token works before expiry' );
 
 # Set ssoTokenLifetime to -1 so any token age exceeds it
 $t->app->helper(
@@ -1273,7 +1264,7 @@ my $client_post = FakeEntry->new(
 	oidcClientId                 => 'postapp',
 	oidcClientName               => 'Post App',
 	oidcClientSecret             => 'p0st-s3cret',
-	oidcIdTokenSignedResponseAlg => 'HS256',
+	oidcIdTokenSignedResponseAlg => 'RS256',
 	oidcRedirectURI              => ['https://postapp.example.com/callback'],
 	oidcScope                    => ['openid'],
 	oidcGrantType                => ['authorization_code'],
@@ -1382,9 +1373,9 @@ $t->get_ok('/.well-known/openid-configuration')
 
 my $disc     = $t->tx->res->json;
 my $alg_list = $disc->{id_token_signing_alg_values_supported};
-ok( ( grep { $_ eq 'RS256' } @$alg_list ), 'discovery advertises RS256' );
-ok( ( grep { $_ eq 'HS256' } @$alg_list ), 'discovery advertises HS256' );
-ok( !( grep { $_ eq 'none' } @$alg_list ), 'discovery does not advertise alg:none' );
+ok( ( grep { $_ eq 'RS256' } @$alg_list ),  'discovery advertises RS256' );
+ok( !( grep { $_ eq 'HS256' } @$alg_list ), 'discovery no longer advertises HS256' );
+ok( !( grep { $_ eq 'none' } @$alg_list ),  'discovery does not advertise alg:none' );
 
 # ── UserInfo via POST ───────────────────────────────────────────────────────
 
@@ -1414,7 +1405,7 @@ my $uipost_token = $t->tx->res->json->{access_token};
 # the endpoint is exempt from the CSRF Referer check (RP server-to-server call).
 $t->post_ok( '/userinfo', { Authorization => "Bearer $uipost_token" } )
 	->status_is(200)
-	->json_is( '/sub'  => 'alice',            'UserInfo POST: sub correct' )
+	->json_is( '/sub'  => $ALICE_SUB,         'UserInfo POST: sub correct' )
 	->json_is( '/name' => 'Alice Wonderland', 'UserInfo POST: name correct' );
 
 # ── UserInfo POST without Referer is allowed even with no referer hook ───────
@@ -1458,7 +1449,7 @@ $t->post_ok( '/userinfo', { Authorization => "Bearer $uipost_token" } )
 	# No Referer on this POST — must NOT be 403
 	$t_api->post_ok( '/userinfo', { Authorization => "Bearer $api_token" } )
 		->status_is(200)
-		->json_is( '/sub' => 'alice', 'POST /userinfo works without a Referer header' );
+		->json_is( '/sub' => $ALICE_SUB, 'POST /userinfo works without a Referer header' );
 }
 
 # ── expires_in is a JSON number even when config provides a string ──────────
@@ -1684,7 +1675,7 @@ $t->get_ok('/jwks')->status_is(200)->json_is( '/keys' => [], 'an unprovisioned p
 	_install_stubs( $t_rp2->app );
 	$t_rp2->get_ok( '/userinfo', { Authorization => "Bearer $s2s_token" } )
 		->status_is(200)
-		->json_is( '/sub' => 'alice', 's2s: UserInfo resolved token with no browser cookie' );
+		->json_is( '/sub' => $ALICE_SUB, 's2s: UserInfo resolved token with no browser cookie' );
 
 	# The code is single-use: a replay (even by the RP) is rejected.
 	$t_rp->post_ok(
@@ -1881,17 +1872,19 @@ $t->get_ok("/sso/logout?id_token_hint=$forged&post_logout_redirect_uri=https://t
 $t->reset_session;
 _install_stubs( $t->app );
 
-# Sign hints locally with testapp's key (the same key material the provider
-# verifies against).
-my $sign_hint = sub {
-	my ($user) = @_;
+# Sign hints locally with the provider's key (the same key material the
+# provider verifies against). The subject is the published one, not a username.
+my $MALLORY_SUB = 'ba1efa11-0000-4000-8000-00000000ba1e';
+my $sign_hint   = sub {
+	my ($subject) = @_;
 	my $hint_header = _b64url_encode('{"alg":"RS256","typ":"JWT","kid":"testapp-kid"}');
 	my $hint_payload
 		= _b64url_encode(
-			Mojo::JSON::encode_json( { iss => 'http://localhost', aud => 'testapp', sub => $user, iat => time() } ) );
+			Mojo::JSON::encode_json( { iss => 'http://localhost', aud => 'testapp', sub => $subject, iat => time() } )
+		);
 	my $hint_sig = _b64url_encode( $testapp_rsa->sign_message( "$hint_header.$hint_payload", 'SHA256', 'v1.5' ) );
 	return "$hint_header.$hint_payload.$hint_sig";
-};
+}; ## end $sign_hint = sub
 
 # Establish alice's SSO session.
 $t->get_ok(
@@ -1901,7 +1894,7 @@ $t->post_ok( '/sso/login',   form => { user     => 'alice', pass => 'correct' } 
 $t->post_ok( '/sso/consent', form => { decision => 'allow' } )->status_is(302);
 
 # Mallory's own (validly signed) token does not force alice out.
-my $mallory_hint = $sign_hint->('mallory');
+my $mallory_hint = $sign_hint->($MALLORY_SUB);
 $t->get_ok("/sso/logout?id_token_hint=$mallory_hint")
 	->status_is(200)
 	->content_like( qr/Sign Out/i, q{another user's verified hint gets the confirmation page, not a logout} );
@@ -1913,7 +1906,7 @@ $t->get_ok(
 
 # A client_id parameter conflicting with the hint's audience also demands
 # confirmation (RP-Initiated Logout 1.0: they MUST correspond).
-my $alice_hint = $sign_hint->('alice');
+my $alice_hint = $sign_hint->($ALICE_SUB);
 $t->get_ok("/sso/logout?id_token_hint=$alice_hint&client_id=secretapp")
 	->status_is(200)
 	->content_like( qr/Sign Out/i, 'client_id conflicting with the hint audience requires confirmation' );
@@ -2053,7 +2046,7 @@ ok(
 	'default-alg id_token signature verifies with the provider key',
 );
 my $da_payload = decode_json( _b64url_decode( $da_parts[1] ) );
-is( $da_payload->{sub},   'alice',      'default-alg id_token sub correct' );
+is( $da_payload->{sub},   $ALICE_SUB,   'default-alg id_token sub correct' );
 is( $da_payload->{aud},   'defaultalg', 'default-alg id_token aud correct' );
 is( $da_payload->{nonce}, 'danonce1',   'default-alg id_token nonce correct' );
 
@@ -2231,7 +2224,7 @@ my $client_jwt_auth = FakeEntry->new(
 	_dn                          => 'oidcClientId=jwtapp,ou=oidc,dc=example,dc=com',
 	oidcClientId                 => 'jwtapp',
 	oidcClientSecret             => 'jwt-s3cret',
-	oidcIdTokenSignedResponseAlg => 'HS256',
+	oidcIdTokenSignedResponseAlg => 'RS256',
 	oidcRedirectURI              => ['https://jwtapp.example.com/cb'],
 	oidcScope                    => ['openid'],
 	oidcGrantType                => ['authorization_code'],
@@ -2583,7 +2576,7 @@ ok(
 my $old_hint_header  = _b64url_encode('{"alg":"RS256","typ":"JWT","kid":"rot-old"}');
 my $old_hint_payload = _b64url_encode(
 	Mojo::JSON::encode_json(
-		{ iss => 'http://localhost', aud => 'rotapp', sub => 'alice', iat => time() - 10, exp => time() + 3600 }
+		{ iss => 'http://localhost', aud => 'rotapp', sub => $ALICE_SUB, iat => time() - 10, exp => time() + 3600 }
 	)
 );
 my $old_hint_sig
@@ -2712,6 +2705,26 @@ _install_stubs( $t->app );
 	is( scalar @scheme, 1, 'non-http(s) issuer warns' );
 }
 
+# ── An unset issuer refuses to start in production ──────────────────────────
+# Deriving iss from the Host header hands whoever controls that header the
+# choice of what this provider claims to be, in every ID token it signs. A
+# warning in a log nobody reads is not a control. (The harness sets no config,
+# so ssoIssuer is unset here.)
+
+{
+	my $started = do {
+		local $ENV{MOJO_MODE} = 'production';
+		eval { Test::Mojo->new('App::Nisaba::WebSSO'); 1 };
+	};
+	my $refusal = $@;
+	ok( !$started, 'an unset ssoIssuer refuses to start in production mode' );
+	like( $refusal, qr/ssoIssuer is not configured/, 'the refusal names the setting' );
+	like( $refusal, qr/Host header/,                 'and explains why deriving it is not acceptable' );
+
+	local $ENV{MOJO_MODE} = 'development';
+	ok( eval { Test::Mojo->new('App::Nisaba::WebSSO'); 1 }, 'development mode still starts without one' );
+}
+
 # ── Refresh tokens (RFC 6749 Section 6, OIDC Core 12) ───────────────────────
 # Issued only to clients whose registration includes the refresh_token grant,
 # rotated on every use.
@@ -2770,7 +2783,7 @@ isnt( $refreshed->{refresh_token}, $grant1->{refresh_token}, 'refresh token is r
 isnt( $refreshed->{access_token},  $grant1->{access_token},  'a fresh access token is minted' );
 
 my $ref_id_payload = decode_json( _b64url_decode( ( split /\./, $refreshed->{id_token} )[1] ) );
-is( $ref_id_payload->{sub}, 'alice', 'refreshed id_token keeps the subject' );
+is( $ref_id_payload->{sub}, $ALICE_SUB, 'refreshed id_token keeps the subject' );
 ok( !exists $ref_id_payload->{nonce}, 'refreshed id_token carries no nonce (OIDC Core 12.2)' );
 is( $ref_id_payload->{auth_time}, $orig_id_payload->{auth_time},
 	'refreshed id_token preserves the original auth_time' );
@@ -2778,7 +2791,7 @@ is( $ref_id_payload->{auth_time}, $orig_id_payload->{auth_time},
 # The new access token works at UserInfo.
 $t->get_ok( '/userinfo', { Authorization => "Bearer $refreshed->{access_token}" } )
 	->status_is(200)
-	->json_is( '/sub' => 'alice', 'refreshed access token resolves at UserInfo' );
+	->json_is( '/sub' => $ALICE_SUB, 'refreshed access token resolves at UserInfo' );
 
 # Scope narrowing: a subset is allowed, an expansion is refused.
 $t->post_ok(
@@ -3019,7 +3032,7 @@ my $grant3 = $get_secretapp_grant->('intro1');
 $t->post_ok( '/introspect', { Authorization => $sec_basic }, form => { token => $grant3->{access_token} } )
 	->status_is(200)
 	->json_is( '/active'     => Mojo::JSON->true, 'own access token introspects as active' )
-	->json_is( '/sub'        => 'alice' )
+	->json_is( '/sub'        => $ALICE_SUB )
 	->json_is( '/username'   => 'alice' )
 	->json_is( '/client_id'  => 'secretapp' )
 	->json_is( '/scope'      => 'openid profile' )
@@ -3028,10 +3041,13 @@ $t->post_ok( '/introspect', { Authorization => $sec_basic }, form => { token => 
 	->json_has('/iat')
 	->json_is( '/iss' => 'http://localhost', 'introspection response names the issuer' );
 
+# RFC 7662 token_type is the OAuth token type — how a token is presented to a
+# resource server. A refresh token is never presented to one, so it reports
+# none; that absence is how a caller tells the two kinds apart.
 $t->post_ok( '/introspect', { Authorization => $sec_basic }, form => { token => $grant3->{refresh_token} } )
 	->status_is(200)
-	->json_is( '/active'     => Mojo::JSON->true, 'own refresh token introspects as active' )
-	->json_is( '/token_type' => 'refresh_token' );
+	->json_is( '/active' => Mojo::JSON->true, 'own refresh token introspects as active' )
+	->json_hasnt( '/token_type', 'a refresh token reports no OAuth token type' );
 
 # Foreign and unknown tokens are simply inactive — no metadata leaks.
 $t->post_ok( '/introspect', { Authorization => $sec_basic }, form => { token => $nort_access } )
@@ -3164,7 +3180,7 @@ my $client_legacy_secret = FakeEntry->new(
 	_dn                          => 'oidcClientId=legacysecret,ou=oidc,dc=example,dc=com',
 	oidcClientId                 => 'legacysecret',
 	oidcClientSecret             => 'legacy-s3cret',
-	oidcIdTokenSignedResponseAlg => 'HS256',
+	oidcIdTokenSignedResponseAlg => 'RS256',
 	oidcRedirectURI              => ['https://legacysecret.example.com/cb'],
 	oidcScope                    => ['openid'],
 	oidcGrantType                => ['authorization_code'],
@@ -3267,7 +3283,7 @@ my $client_enc = FakeEntry->new(
 	_dn                          => 'oidcClientId=encapp,ou=oidc,dc=example,dc=com',
 	oidcClientId                 => 'encapp',
 	oidcClientSecret             => $enc_secret,
-	oidcIdTokenSignedResponseAlg => 'HS256',
+	oidcIdTokenSignedResponseAlg => 'RS256',
 	oidcRedirectURI              => ['https://encapp.example.com/cb'],
 	oidcScope                    => ['openid'],
 	oidcGrantType                => ['authorization_code'],
@@ -3443,49 +3459,49 @@ $t->get_ok("$authz_base&state=man2&max_age=9999")
 	->status_is(302)
 	->header_like( Location => qr{/sso/consent}, 'session within max_age proceeds' );
 
-# ── RP-initiated logout with an HS256-signed hint ────────────────────────────
+# ── RP-initiated logout with a verified hint ────────────────────────────────
 
 $t->reset_session;
 _install_stubs(
 	$t->app,
 	getOIDCClientEntry => sub {
 		my ( $self, $args ) = @_;
-		return $client_hs256 if ( $args->{clientId} // '' ) eq 'hs256app';
+		return $client_rs256 if ( $args->{clientId} // '' ) eq 'rs256app';
 		return undef;
 	},
 );
 
 $t->get_ok(
-	'/authorize?client_id=hs256app&redirect_uri=https://hs256app.example.com/callback&response_type=code&scope=openid&state=hlo1'
+	'/authorize?client_id=rs256app&redirect_uri=https://rs256app.example.com/callback&response_type=code&scope=openid&state=hlo1'
 )->status_is(302);
 $t->post_ok( '/sso/login',   form => { user     => 'alice', pass => 'correct' } )->status_is(302);
 $t->post_ok( '/sso/consent', form => { decision => 'allow' } )->status_is(302);
 my $hlo_code = Mojo::URL->new( $t->tx->res->headers->location )->query->param('code');
 $t->post_ok(
 	'/token',
-	{ Authorization => 'Basic ' . MIME::Base64::encode_base64( "hs256app:$hs256_secret", '' ) },
 	form => {
 		grant_type   => 'authorization_code',
 		code         => $hlo_code,
-		redirect_uri => 'https://hs256app.example.com/callback',
+		client_id    => 'rs256app',
+		redirect_uri => 'https://rs256app.example.com/callback',
 	}
 )->status_is(200);
 my $hlo_id_token = $t->tx->res->json->{id_token};
 
 $t->get_ok(
-	"/sso/logout?id_token_hint=$hlo_id_token&post_logout_redirect_uri=https://hs256app.example.com/loggedout&state=hlo9"
+	"/sso/logout?id_token_hint=$hlo_id_token&post_logout_redirect_uri=https://rs256app.example.com/loggedout&state=hlo9"
 )->status_is(302)->header_is(
-	Location => 'https://hs256app.example.com/loggedout?state=hlo9',
-	'HS256-signed hint verifies and redirects to the registered post-logout URI'
+	Location => 'https://rs256app.example.com/loggedout?state=hlo9',
+	'a verified hint redirects to the registered post-logout URI'
 );
 
-# A hint from a foreign issuer is not verified, even with a valid signature.
-my $evil_header  = _b64url_encode('{"alg":"HS256","typ":"JWT"}');
+# A hint from a foreign issuer is not verified, even signed with our own key.
+my $evil_header  = _b64url_encode('{"alg":"RS256","typ":"JWT","kid":"testapp-kid"}');
 my $evil_payload = _b64url_encode(
-	Mojo::JSON::encode_json( { iss => 'https://evil.example.com', aud => 'hs256app', sub => 'alice' } ) );
-my $evil_sig  = _b64url_encode( Digest::SHA::hmac_sha256( "$evil_header.$evil_payload", $hs256_secret ) );
+	Mojo::JSON::encode_json( { iss => 'https://evil.example.com', aud => 'rs256app', sub => $ALICE_SUB } ) );
+my $evil_sig  = _b64url_encode( $testapp_rsa->sign_message( "$evil_header.$evil_payload", 'SHA256', 'v1.5' ) );
 my $evil_hint = "$evil_header.$evil_payload.$evil_sig";
-$t->get_ok("/sso/logout?id_token_hint=$evil_hint&post_logout_redirect_uri=https://hs256app.example.com/loggedout")
+$t->get_ok("/sso/logout?id_token_hint=$evil_hint&post_logout_redirect_uri=https://rs256app.example.com/loggedout")
 	->status_is(200)
 	->content_like( qr/Sign Out/, 'hint with a foreign issuer requires confirmation' );
 
@@ -3513,7 +3529,7 @@ my $uif_token = $t->tx->res->json->{access_token};
 
 $t->post_ok( '/userinfo', form => { access_token => $uif_token } )
 	->status_is(200)
-	->json_is( '/sub' => 'alice', 'access_token accepted as a form parameter (RFC 6750 2.2)' );
+	->json_is( '/sub' => $ALICE_SUB, 'access_token accepted as a form parameter (RFC 6750 2.2)' );
 
 # ── JWKS serves the provider key set ─────────────────────────────────────────
 # Every key of a rotated set is published so tokens signed before the rotation
@@ -3661,7 +3677,7 @@ subtest 'Crypt::JWT relying-party verification' => sub {
 	};
 	ok( !$@, 'Crypt::JWT verifies RS256 id_token against published JWKS' )
 		or diag "decode_jwt failed: $@";
-	is( $claims->{sub},   'alice',             'RS256 verified claim: sub' );
+	is( $claims->{sub},   $ALICE_SUB,          'RS256 verified claim: sub' );
 	is( $claims->{aud},   'rs256app',          'RS256 verified claim: aud' );
 	is( $claims->{nonce}, 'cjnonce1',          'RS256 verified claim: nonce' );
 	is( $claims->{email}, 'alice@example.com', 'RS256 verified claim: email' );
@@ -3716,30 +3732,29 @@ subtest 'Crypt::JWT relying-party verification' => sub {
 		->status_is(500)
 		->json_is( '/error' => 'server_error', 'provider refuses to issue an unsigned (alg=none) token' );
 
-	# ── HS256: verify with the shared client secret ──
+	# ── HS256 is refused, whatever the registration says ──
+	# The relying party would have to hold the signing key for HS256 to work,
+	# which is exactly why it is gone. A client still registered for it gets a
+	# server_error, not a token signed some other way.
 	my $hs_basic = 'Basic ' . MIME::Base64::encode_base64( "hs256app:$hs256_secret", '' );
-	my $hs_token = $get_id_token->(
-		'hs256app',                                      'https://hs256app.example.com/callback',
-		'scope=openid+profile&state=cj3&nonce=cjnonce3', headers => { Authorization => $hs_basic },
-	);
+	$tj->reset_session;
+	$tj->get_ok( '/authorize?client_id=hs256app&redirect_uri=https://hs256app.example.com/callback'
+			. '&response_type=code&scope=openid&state=cj3&nonce=cjnonce3' )->status_is(302);
+	$tj->post_ok( '/sso/login',   form => { user     => 'alice', pass => 'correct' } )->status_is(302);
+	$tj->post_ok( '/sso/consent', form => { decision => 'allow' } )->status_is(302);
+	my $hs_code = Mojo::URL->new( $tj->tx->res->headers->location )->query->param('code');
+	$tj->post_ok(
+		'/token',
+		{ Authorization => $hs_basic },
+		form => {
+			grant_type   => 'authorization_code',
+			code         => $hs_code,
+			redirect_uri => 'https://hs256app.example.com/callback',
+		}
+		)
+		->status_is(500)
+		->json_is( '/error' => 'server_error', 'a client registered for HS256 is refused, not downgraded' );
 
-	my $hs_claims = eval {
-		Crypt::JWT::decode_jwt(
-			token        => $hs_token,
-			key          => $hs256_secret,
-			accepted_alg => 'HS256',
-			verify_iss   => sub { $_[0] eq 'http://localhost' },
-			verify_aud   => sub { $_[0] eq 'hs256app' },
-		);
-	};
-	ok( !$@, 'Crypt::JWT verifies HS256 id_token with the client secret' )
-		or diag "decode_jwt HS256 failed: $@";
-	is( $hs_claims->{aud},   'hs256app', 'HS256 verified claim: aud' );
-	is( $hs_claims->{nonce}, 'cjnonce3', 'HS256 verified claim: nonce' );
-
-	# Wrong secret → must fail.
-	eval { Crypt::JWT::decode_jwt( token => $hs_token, key => 'wrong-secret', accepted_alg => 'HS256' ); };
-	ok( $@, 'HS256 id_token rejected with the wrong secret' );
 }; ## end 'Crypt::JWT relying-party verification' => sub
 
 # ── Request objects are refused, not ignored (OIDC Core 6) ──────────────────
@@ -3812,6 +3827,7 @@ $t->get_ok("$ro_base&state=ma-stale&max_age=1")
 my $usr_bob = FakeEntry->new(
 	_dn         => 'uid=bob,ou=users,dc=example,dc=com',
 	uid         => 'bob',
+	entryUUID   => $BOB_SUB,
 	displayName => 'Bob Barker',
 	givenName   => 'Bob',
 	sn          => 'Barker',
@@ -3870,7 +3886,7 @@ $t->post_ok(
 	}
 )->status_is(200);
 my $sw_payload = decode_json( _b64url_decode( ( split /\./, $t->tx->res->json->{id_token} )[1] ) );
-is( $sw_payload->{sub}, 'bob', 'the code issued after the switch belongs to bob' );
+is( $sw_payload->{sub}, $BOB_SUB, 'the code issued after the switch belongs to bob' );
 
 # ── Introspection agrees with the token endpoint on refresh expiry ──────────
 # A refresh token's life is absolute, measured from the original authorization:
@@ -3949,7 +3965,7 @@ my $stale_token = do {
 
 $t->get_ok( '/userinfo', { Authorization => "Bearer $stale_token" } )
 	->status_is(200)
-	->json_is( '/sub' => 'alice', 'the token resolves while the client is registered' );
+	->json_is( '/sub' => $ALICE_SUB, 'the token resolves while the client is registered' );
 
 # The client is deleted out from under the token.
 _install_stubs( $t->app, getOIDCClientEntry => sub { return undef } );
@@ -3998,7 +4014,7 @@ $user_lookup_failed = 0;
 _install_stubs( $t->app );
 $t->get_ok( '/userinfo', { Authorization => "Bearer $second_token" } )
 	->status_is(200)
-	->json_is( '/sub' => 'alice', 'the token survived the transient failure' );
+	->json_is( '/sub' => $ALICE_SUB, 'the token survived the transient failure' );
 
 # A subject that is genuinely gone does end the token.
 $user_lookup_failed = 0;
@@ -4012,6 +4028,512 @@ _install_stubs(
 $t->get_ok( '/userinfo', { Authorization => "Bearer $second_token" } )
 	->status_is(401)
 	->json_is( '/error' => 'invalid_token', 'a deleted account ends its access tokens' );
+
+_install_stubs( $t->app );
+
+# ── Registered grant and response types are enforced ────────────────────────
+# oidcGrantType and oidcResponseType are allow-lists, not documentation. Only
+# refresh_token was ever checked, which let a client registered for neither
+# walk the whole authorization code flow.
+
+my $client_norhs = FakeEntry->new(
+	_dn                          => 'oidcClientId=norhsapp,ou=oidc,dc=example,dc=com',
+	oidcClientId                 => 'norhsapp',
+	oidcRedirectURI              => ['https://norhsapp.example.com/cb'],
+	oidcScope                    => ['openid'],
+	oidcGrantType                => ['refresh_token'],                                   # deliberately not authorization_code
+	oidcResponseType             => ['code'],
+	oidcTokenEndpointAuthMethod  => 'none',
+	oidcIdTokenSignedResponseAlg => 'RS256',
+);
+
+my $client_notoken = FakeEntry->new(
+	_dn                          => 'oidcClientId=notokenapp,ou=oidc,dc=example,dc=com',
+	oidcClientId                 => 'notokenapp',
+	oidcRedirectURI              => ['https://notokenapp.example.com/cb'],
+	oidcScope                    => ['openid'],
+	oidcGrantType                => ['authorization_code'],
+	oidcResponseType             => ['id_token'],                                          # deliberately not code
+	oidcTokenEndpointAuthMethod  => 'none',
+	oidcIdTokenSignedResponseAlg => 'RS256',
+);
+
+$t->reset_session;
+_install_stubs(
+	$t->app,
+	getOIDCClientEntry => sub {
+		my ( $self, $args ) = @_;
+		return $client_norhs   if ( $args->{clientId} // '' ) eq 'norhsapp';
+		return $client_notoken if ( $args->{clientId} // '' ) eq 'notokenapp';
+		return $client_public  if ( $args->{clientId} // '' ) eq 'testapp';
+		return undef;
+	},
+);
+
+$t->get_ok( '/authorize?client_id=norhsapp&redirect_uri=https://norhsapp.example.com/cb'
+		. '&response_type=code&scope=openid&state=gt1' )->status_is(302)->header_like(
+		Location => qr/error=unauthorized_client/,
+		'a client not registered for authorization_code is refused'
+		);
+
+$t->get_ok( '/authorize?client_id=notokenapp&redirect_uri=https://notokenapp.example.com/cb'
+		. '&response_type=code&scope=openid&state=rt1' )->status_is(302)->header_like(
+		Location => qr/error=unauthorized_client/,
+		'a client not registered for response_type=code is refused'
+		);
+
+# The token endpoint enforces it too, for a code minted before a registration
+# changed underneath it.
+$TEST_STORAGE->put(
+	'code',
+	'grantless-code',
+	{
+		client_id => 'norhsapp',
+		user      => 'alice',
+		scope     => 'openid',
+		issued_at => time(),
+		auth_time => time(),
+	},
+	600,
+);
+$t->post_ok(
+	'/token',
+	form => {
+		grant_type => 'authorization_code',
+		code       => 'grantless-code',
+		client_id  => 'norhsapp',
+	}
+	)
+	->status_is(400)
+	->json_is( '/error' => 'unauthorized_client', 'the token endpoint refuses the unregistered grant too' );
+
+# ── The subject is never-reassigned, not the username ───────────────────────
+# OIDC Core 2: a `sub` that can be handed to somebody else means the new holder
+# inherits every relying-party account the old one had. Usernames get recycled;
+# entryUUID does not.
+
+$t->reset_session;
+_install_stubs( $t->app );
+
+my $sub_token = do {
+	$t->get_ok("$ro_base+profile+email&state=subj1&nonce=subjnonce1")->status_is(302);
+	$t->post_ok( '/sso/login',   form => { user     => 'alice', pass => 'correct' } )->status_is(302);
+	$t->post_ok( '/sso/consent', form => { decision => 'allow' } )->status_is(302);
+	my $code = Mojo::URL->new( $t->tx->res->headers->location )->query->param('code');
+	$t->post_ok(
+		'/token',
+		form => {
+			grant_type   => 'authorization_code',
+			code         => $code,
+			client_id    => 'testapp',
+			redirect_uri => 'https://testapp.example.com/callback',
+		}
+	)->status_is(200);
+	$t->tx->res->json;
+};
+
+my $sub_payload = decode_json( _b64url_decode( ( split /\./, $sub_token->{id_token} )[1] ) );
+is( $sub_payload->{sub}, $ALICE_SUB, 'the id_token subject is the directory UUID' );
+isnt( $sub_payload->{sub}, 'alice', 'and is not the username' );
+is( $sub_payload->{preferred_username}, undef, 'the username is not smuggled into the id_token' );
+
+# UserInfo must agree, or a relying party cannot line the two up.
+$t->get_ok( '/userinfo', { Authorization => "Bearer $sub_token->{access_token}" } )
+	->status_is(200)
+	->json_is( '/sub'                => $ALICE_SUB, 'UserInfo publishes the same subject' )
+	->json_is( '/preferred_username' => 'alice',    'the username is available as preferred_username' );
+
+# ssoSubjectAttribute=uid restores usernames for anyone who wants them.
+$t->app->pt->{ini}{''}{ssoSubjectAttribute} = 'uid';
+$t->get_ok( '/userinfo', { Authorization => "Bearer $sub_token->{access_token}" } )
+	->status_is(200)
+	->json_is( '/sub' => 'alice', 'ssoSubjectAttribute=uid publishes the username instead' );
+delete $t->app->pt->{ini}{''}{ssoSubjectAttribute};
+
+# A user whose subject attribute cannot be resolved gets no token at all,
+# rather than one carrying a recyclable identifier.
+my $usr_nouuid = FakeEntry->new(
+	_dn         => 'uid=nouuid,ou=users,dc=example,dc=com',
+	uid         => 'nouuid',
+	displayName => 'No UUID',
+	objectClass => ['inetOrgPerson'],
+);
+$t->reset_session;
+_install_stubs(
+	$t->app,
+	userVerifyPassword => sub {
+		my ( $self, $args ) = @_;
+		die "bad password\n" unless ( $args->{user} // '' ) eq 'nouuid' && ( $args->{password} // '' ) eq 'correct';
+	},
+	getUserEntry => sub {
+		my ( $self, $args ) = @_;
+		return $usr_nouuid if ( $args->{user} // '' ) eq 'nouuid';
+		return undef;
+	},
+);
+$t->get_ok("$ro_base&state=subj2")->status_is(302);
+$t->post_ok( '/sso/login',   form => { user     => 'nouuid', pass => 'correct' } )->status_is(302);
+$t->post_ok( '/sso/consent', form => { decision => 'allow' } )->status_is(302);
+my $nouuid_code = Mojo::URL->new( $t->tx->res->headers->location )->query->param('code');
+$t->post_ok(
+	'/token',
+	form => {
+		grant_type   => 'authorization_code',
+		code         => $nouuid_code,
+		client_id    => 'testapp',
+		redirect_uri => 'https://testapp.example.com/callback',
+	}
+	)
+	->status_is(500)
+	->json_is( '/error' => 'server_error', 'an unresolvable subject fails closed rather than falling back' );
+
+# ── id_token_hint names the user the request is for (OIDC Core 3.1.2.1) ─────
+# A relying party that asks to re-authenticate alice and silently gets bob
+# would attribute bob's data to alice.
+
+$t->reset_session;
+_install_stubs(
+	$t->app,
+	userVerifyPassword => sub {
+		my ( $self, $args ) = @_;
+		my %passwords = ( alice => 'correct', bob => 'alsocorrect' );
+		die "bad password\n" unless ( $passwords{ $args->{user} // '' } // '' ) eq ( $args->{password} // '' );
+	},
+	getUserEntry => sub {
+		my ( $self, $args ) = @_;
+		return $usr_alice if ( $args->{user} // '' ) eq 'alice';
+		return $usr_bob   if ( $args->{user} // '' ) eq 'bob';
+		return undef;
+	},
+);
+
+# Sign in as bob and consent, so nothing but the hint stands in the way.
+$t->get_ok("$ro_base&state=hint0")->status_is(302);
+$t->post_ok( '/sso/login',   form => { user     => 'bob', pass => 'alsocorrect' } )->status_is(302);
+$t->post_ok( '/sso/consent', form => { decision => 'allow' } )->status_is(302);
+
+# Bob's own hint is satisfied by bob's session.
+my $bob_hint = $sign_hint->($BOB_SUB);
+$t->get_ok("$ro_base&state=hint1&id_token_hint=$bob_hint")
+	->status_is(302)
+	->header_like( Location => qr{^https://testapp\.example\.com/callback}, "bob's own hint proceeds" );
+
+# Alice's hint against bob's session must not be answered as bob.
+my $alice_hint2 = $sign_hint->($ALICE_SUB);
+$t->get_ok("$ro_base&state=hint2&id_token_hint=$alice_hint2")
+	->status_is(302)
+	->header_like( Location => qr{/sso/login}, "another user's hint sends the request back through login" );
+
+# With prompt=none there is no interactive way out, so it is login_required.
+$t->get_ok("$ro_base&state=hint3&prompt=none&id_token_hint=$alice_hint2")
+	->status_is(302)
+	->header_like( Location => qr/error=login_required/, 'a mismatched hint with prompt=none is login_required' );
+
+# An unverifiable hint is refused rather than ignored.
+$t->get_ok("$ro_base&state=hint4&id_token_hint=not.a.jwt")
+	->status_is(302)
+	->header_like( Location => qr/error=invalid_request/, 'an unverifiable id_token_hint is refused' );
+
+_install_stubs( $t->app );
+
+# ── Repeated parameters are refused (RFC 6749 3.1) ──────────────────────────
+# param() returns the last of a repeated pair. Whichever component reads the
+# first value and whichever reads the last then disagree about what was asked
+# for, which is the whole of a parameter-pollution attack.
+
+$t->reset_session;
+_install_stubs( $t->app );
+
+$t->get_ok( '/authorize?client_id=testapp&redirect_uri=https://evil.example.com/cb'
+		. '&redirect_uri=https://testapp.example.com/callback&response_type=code&scope=openid&state=dup1' )
+	->status_is(200)
+	->content_like( qr/appears more than once/, 'a repeated redirect_uri is refused, not resolved' );
+
+$t->get_ok("$ro_base+profile&state=dup2")
+	->status_is(302)
+	->header_like( Location => qr{/sso/login}, 'a single scope parameter is fine' );
+
+$t->get_ok("$ro_base&state=dup3&scope=openid+profile")
+	->status_is(200)
+	->content_like( qr/appears more than once/, 'a repeated scope is refused too' );
+
+$t->post_ok(
+	'/token',
+	form => {
+		grant_type   => 'authorization_code',
+		code         => [ 'first', 'second' ],
+		client_id    => 'testapp',
+		redirect_uri => 'https://testapp.example.com/callback',
+	}
+)->status_is(400)->json_is( '/error' => 'invalid_request', 'a repeated code at the token endpoint is refused' );
+
+# ── RFC 9207: the authorization response names the issuer ───────────────────
+# Without it, a relying party talking to several providers can be handed a code
+# from one and made to redeem it at another.
+
+$t->get_ok('/.well-known/openid-configuration')->status_is(200)->json_is(
+	'/authorization_response_iss_parameter_supported' => Mojo::JSON->true,
+	'discovery advertises the iss response parameter'
+);
+
+$t->reset_session;
+$t->get_ok("$ro_base+profile&state=iss1")->status_is(302);
+$t->post_ok( '/sso/login',   form => { user     => 'alice', pass => 'correct' } )->status_is(302);
+$t->post_ok( '/sso/consent', form => { decision => 'allow' } )
+	->status_is(302)
+	->header_like( Location => qr/[?&]iss=http%3A%2F%2Flocalhost/, 'the code response carries iss' );
+
+# Error responses carry it too, so a failure can be attributed.
+$t->get_ok("$ro_base&state=iss2&prompt=bogus")
+	->status_is(302)
+	->header_like( Location => qr/error=invalid_request/,          'a bad prompt is an error response' )
+	->header_like( Location => qr/[?&]iss=http%3A%2F%2Flocalhost/, 'and it carries iss as well' );
+
+# ── UserInfo: bearer token placement and scope ──────────────────────────────
+
+$t->reset_session;
+_install_stubs( $t->app );
+
+my $ui_token = do {
+	$t->get_ok("$ro_base+profile&state=ui1")->status_is(302);
+	$t->post_ok( '/sso/login',   form => { user     => 'alice', pass => 'correct' } )->status_is(302);
+	$t->post_ok( '/sso/consent', form => { decision => 'allow' } )->status_is(302);
+	my $code = Mojo::URL->new( $t->tx->res->headers->location )->query->param('code');
+	$t->post_ok(
+		'/token',
+		form => {
+			grant_type   => 'authorization_code',
+			code         => $code,
+			client_id    => 'testapp',
+			redirect_uri => 'https://testapp.example.com/callback',
+		}
+	)->status_is(200);
+	$t->tx->res->json->{access_token};
+};
+
+# RFC 6750 2.3: the query-string form writes bearer tokens into access logs,
+# proxy logs and Referer headers. Refused by name, so the RP learns why.
+$t->get_ok("/userinfo?access_token=$ui_token")
+	->status_is(400)
+	->json_is( '/error' => 'invalid_request', 'a token in the query string is refused' )
+	->header_like( 'WWW-Authenticate' => qr/invalid_request/, 'and the refusal is signalled in WWW-Authenticate' );
+
+# The header and the form body still work.
+$t->get_ok( '/userinfo', { Authorization => "Bearer $ui_token" } )
+	->status_is(200)
+	->json_is( '/sub' => $ALICE_SUB, 'the Authorization header is accepted' );
+$t->post_ok( '/userinfo', form => { access_token => $ui_token } )
+	->status_is(200)
+	->json_is( '/sub' => $ALICE_SUB, 'the form body is accepted (RFC 6750 2.2)' );
+
+# OIDC Core 5.3: UserInfo answers to a token issued with the openid scope.
+$TEST_STORAGE->put( 'token', 'no-openid-token',
+	{ user => 'alice', scope => 'profile', client_id => 'testapp', issued_at => time() }, 3600, );
+$t->get_ok( '/userinfo', { Authorization => 'Bearer no-openid-token' } )
+	->status_is(403)
+	->json_is( '/error' => 'insufficient_scope', 'a token without the openid scope cannot read claims' )
+	->header_like( 'WWW-Authenticate' => qr/scope="openid"/, 'and is told which scope it needs' );
+
+# ── id_token_hint algorithm comes from the registration ─────────────────────
+# Reading the algorithm out of the token header lets whoever holds one of the
+# two key types decide which one is checked. A confidential client registered
+# for RS256 still has a client secret — it authenticates at the token endpoint
+# with it — so anyone holding that secret could forge an HS256 hint and have
+# the provider obligingly switch to HMAC to check it.
+
+my $client_rs256_secret = FakeEntry->new(
+	_dn                          => 'oidcClientId=rs256secret,ou=oidc,dc=example,dc=com',
+	oidcClientId                 => 'rs256secret',
+	oidcClientName               => 'RS256 Confidential App',
+	oidcClientSecret             => 'rs-secret',
+	oidcRedirectURI              => ['https://rs256secret.example.com/cb'],
+	oidcScope                    => ['openid'],
+	oidcGrantType                => ['authorization_code'],
+	oidcResponseType             => ['code'],
+	oidcTokenEndpointAuthMethod  => 'client_secret_basic',
+	oidcIdTokenSignedResponseAlg => 'RS256',
+);
+
+$t->reset_session;
+_install_stubs(
+	$t->app,
+	getOIDCClientEntry => sub {
+		my ( $self, $args ) = @_;
+		return $client_rs256_secret if ( $args->{clientId} // '' ) eq 'rs256secret';
+		return $client_public       if ( $args->{clientId} // '' ) eq 'testapp';
+		return undef;
+	},
+);
+
+# The hint is signed with the client secret, naming HS256 in its header, for a
+# client whose registration says RS256.
+my $hs_forged_hint = do {
+	my $header = _b64url_encode('{"alg":"HS256","typ":"JWT"}');
+	my $payload
+		= _b64url_encode(
+			Mojo::JSON::encode_json( { iss => 'http://localhost', aud => 'rs256secret', sub => $ALICE_SUB } ) );
+	require Digest::SHA;
+	my $sig = _b64url_encode( Digest::SHA::hmac_sha256( "$header.$payload", 'rs-secret' ) );
+	"$header.$payload.$sig";
+};
+
+# Establish alice's session, then present the forged hint to the end-session
+# endpoint: a hint the provider considers verified logs out without asking.
+$t->get_ok("$ro_base&state=alg0")->status_is(302);
+$t->post_ok( '/sso/login',   form => { user     => 'alice', pass => 'correct' } )->status_is(302);
+$t->post_ok( '/sso/consent', form => { decision => 'allow' } )->status_is(302);
+
+$t->get_ok("/sso/logout?id_token_hint=$hs_forged_hint")
+	->status_is(200)
+	->content_like( qr/Sign Out/i, 'a hint signed with an algorithm the client did not register is not verified' );
+
+# The session survived — the hint bought nothing.
+$t->get_ok("$ro_base&state=alg2")
+	->status_is(302)
+	->header_like( Location => qr{^https://testapp\.example\.com/callback}, 'and the session was not ended' );
+
+# ── Durable consents can be reviewed and withdrawn ──────────────────────────
+# They outlive the browser session and nothing expires them by default, so the
+# End-User needs to see and undo them.
+
+$t->reset_session;
+_install_stubs( $t->app, getOIDCClients => sub { return [$client_public] } );
+
+$t->get_ok('/sso/consents')->status_is(200)->content_like( qr/Not Signed In/, 'the consent list requires a session' );
+
+$t->get_ok("$ro_base+profile&state=cm1")->status_is(302);
+$t->post_ok( '/sso/login',   form => { user     => 'alice', pass     => 'correct' } )->status_is(302);
+$t->post_ok( '/sso/consent', form => { decision => 'allow', remember => 1 } )->status_is(302);
+
+$t->get_ok('/sso/consents')
+	->status_is(200)
+	->content_like( qr/Test Application/, 'the remembered client is listed' )
+	->content_like( qr/openid/,           'with the scopes it was granted' );
+
+# Remembered means the next request is answered without the consent screen.
+$t->get_ok("$ro_base+profile&state=cm2")
+	->status_is(302)
+	->header_like( Location => qr{^https://testapp\.example\.com/callback}, 'the remembered grant is honoured' );
+
+$t->post_ok( '/sso/consents/revoke', form => { client_id => 'testapp' } )
+	->status_is(302)
+	->header_like( Location => qr{/sso/consents}, 'withdrawing returns to the list' );
+
+$t->get_ok('/sso/consents')
+	->status_is(200)
+	->content_like( qr/not asked us to remember/, 'the withdrawn client is gone from the list' );
+
+# And the next request asks again — both the durable record and the session
+# copy have to go, or the session would keep waving it through.
+$t->get_ok("$ro_base+profile&state=cm3")
+	->status_is(302)
+	->header_like( Location => qr{/sso/consent}, 'the client must ask for consent again' );
+
+_install_stubs( $t->app );
+
+# ── A hashed client secret authenticates at the token endpoint ──────────────
+# The directory holds a salted digest, not the secret. Nothing in the provider
+# needs the cleartext any more — which only became true once HS256, which used
+# the secret as an HMAC key, was dropped.
+
+my $hashed_client = FakeEntry->new(
+	_dn                          => 'oidcClientId=hashedapp,ou=oidc,dc=example,dc=com',
+	oidcClientId                 => 'hashedapp',
+	oidcClientSecret             => App::Nisaba::WebUtil::hash_client_secret('the-real-secret'),
+	oidcRedirectURI              => ['https://hashedapp.example.com/cb'],
+	oidcScope                    => ['openid'],
+	oidcGrantType                => ['authorization_code'],
+	oidcResponseType             => ['code'],
+	oidcTokenEndpointAuthMethod  => 'client_secret_basic',
+	oidcIdTokenSignedResponseAlg => 'RS256',
+);
+
+$t->reset_session;
+_install_stubs(
+	$t->app,
+	getOIDCClientEntry => sub {
+		my ( $self, $args ) = @_;
+		return $hashed_client if ( $args->{clientId} // '' ) eq 'hashedapp';
+		return undef;
+	},
+);
+
+unlike( $hashed_client->get_value('oidcClientSecret'),
+	qr/the-real-secret/, 'the stored value does not contain the secret' );
+
+my $hashed_authz = '/authorize?client_id=hashedapp&redirect_uri=https://hashedapp.example.com/cb'
+	. '&response_type=code&scope=openid';
+
+$t->get_ok("$hashed_authz&state=hc1")->status_is(302);
+$t->post_ok( '/sso/login',   form => { user     => 'alice', pass => 'correct' } )->status_is(302);
+$t->post_ok( '/sso/consent', form => { decision => 'allow' } )->status_is(302);
+my $hashed_code = Mojo::URL->new( $t->tx->res->headers->location )->query->param('code');
+
+$t->post_ok(
+	'/token',
+	{ Authorization => 'Basic ' . MIME::Base64::encode_base64( 'hashedapp:the-real-secret', '' ) },
+	form => {
+		grant_type   => 'authorization_code',
+		code         => $hashed_code,
+		redirect_uri => 'https://hashedapp.example.com/cb',
+	}
+)->status_is(200)->json_has( '/id_token', 'the cleartext secret authenticates against the stored digest' );
+
+# The stored digest is not itself a usable credential.
+$t->get_ok("$hashed_authz&state=hc2")->status_is(302);
+my $digest_code = Mojo::URL->new( $t->tx->res->headers->location )->query->param('code');
+$t->post_ok(
+	'/token',
+	{
+		Authorization => 'Basic '
+			. MIME::Base64::encode_base64( 'hashedapp:' . $hashed_client->get_value('oidcClientSecret'), '' )
+	},
+	form => {
+		grant_type   => 'authorization_code',
+		code         => $digest_code,
+		redirect_uri => 'https://hashedapp.example.com/cb',
+	}
+)->status_is(401)->json_is( '/error' => 'invalid_client', 'presenting the stored digest is not authentication' );
+
+# And a secret written before hashing existed still authenticates, so a
+# directory that predates this keeps working.
+my $legacy_client = FakeEntry->new(
+	_dn                          => 'oidcClientId=legacyapp,ou=oidc,dc=example,dc=com',
+	oidcClientId                 => 'legacyapp',
+	oidcClientSecret             => 'plain-old-secret',
+	oidcRedirectURI              => ['https://legacyapp.example.com/cb'],
+	oidcScope                    => ['openid'],
+	oidcGrantType                => ['authorization_code'],
+	oidcResponseType             => ['code'],
+	oidcTokenEndpointAuthMethod  => 'client_secret_basic',
+	oidcIdTokenSignedResponseAlg => 'RS256',
+);
+
+$t->reset_session;
+_install_stubs(
+	$t->app,
+	getOIDCClientEntry => sub {
+		my ( $self, $args ) = @_;
+		return $legacy_client if ( $args->{clientId} // '' ) eq 'legacyapp';
+		return undef;
+	},
+);
+
+$t->get_ok( '/authorize?client_id=legacyapp&redirect_uri=https://legacyapp.example.com/cb'
+		. '&response_type=code&scope=openid&state=lc1' )->status_is(302);
+$t->post_ok( '/sso/login',   form => { user     => 'alice', pass => 'correct' } )->status_is(302);
+$t->post_ok( '/sso/consent', form => { decision => 'allow' } )->status_is(302);
+my $legacy_code = Mojo::URL->new( $t->tx->res->headers->location )->query->param('code');
+
+$t->post_ok(
+	'/token',
+	{ Authorization => 'Basic ' . MIME::Base64::encode_base64( 'legacyapp:plain-old-secret', '' ) },
+	form => {
+		grant_type   => 'authorization_code',
+		code         => $legacy_code,
+		redirect_uri => 'https://legacyapp.example.com/cb',
+	}
+)->status_is(200)->json_has( '/id_token', 'a legacy cleartext secret still authenticates' );
 
 _install_stubs( $t->app );
 

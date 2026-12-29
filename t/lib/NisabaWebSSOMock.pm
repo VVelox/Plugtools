@@ -66,6 +66,7 @@ sub _user {
 	return NisabaWebSSOMock::Entry->new(
 		_dn         => "uid=$USER,ou=users,dc=example,dc=com",
 		uid         => $USER,
+		entryUUID   => 'e7a1c0de-0000-4000-8000-00000000a11c',
 		displayName => 'Alice Wonderland',
 		mail        => 'alice@example.com',
 		objectClass => [ 'posixAccount', 'inetOrgPerson', 'person' ],

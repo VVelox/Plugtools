@@ -18,9 +18,11 @@
     ['clientSecret', 'oidcClientSecret', 'Client Secret', 'secret', undef],
   );
 
+  # Only fields the SSO provider actually acts on are offered. A control that
+  # writes a value nothing reads is worse than no control at all — see the
+  # list of deliberate omissions in Web::Controller::OIDC::update.
   my @core_select_fields = (
     ['applicationType', 'oidcApplicationType',          'Application Type',   'select', [qw(web native)]],
-    ['subjectType',     'oidcSubjectType',              'Subject Type',       'select', [qw(public pairwise)]],
   );
 
   # Auth method options: [value, short_label, description]. Only methods the
@@ -31,32 +33,20 @@
     ['none',                'None (Public Client)',  'No client authentication — for public/native clients that have no secret'],
   );
 
+  # Shown on the consent screen, so these are constrained to http(s) on write.
   my @uri_fields = (
     ['clientURI',           'oidcClientURI',           'Client URI'],
     ['logoURI',             'oidcLogoURI',             'Logo URI'],
     ['policyURI',           'oidcPolicyURI',           'Policy URI'],
     ['tosURI',              'oidcTosURI',              'ToS URI'],
-    ['jwksURI',             'oidcJwksURI',             'JWKS URI'],
-    ['initiateLoginURI',    'oidcInitiateLoginURI',    'Initiate Login URI'],
-    ['sectorIdentifierURI', 'oidcSectorIdentifierURI', 'Sector Identifier URI'],
   );
 
   my @crypto_fields = (
     ['idTokenSignedResponseAlg',     'oidcIdTokenSignedResponseAlg',     'ID Token Signing Alg'],
-    ['idTokenEncryptedResponseAlg',  'oidcIdTokenEncryptedResponseAlg',  'ID Token Encryption Alg'],
-    ['idTokenEncryptedResponseEnc',  'oidcIdTokenEncryptedResponseEnc',  'ID Token Encryption Enc'],
-    ['userInfoSignedResponseAlg',    'oidcUserInfoSignedResponseAlg',    'UserInfo Signing Alg'],
-    ['userInfoEncryptedResponseAlg', 'oidcUserInfoEncryptedResponseAlg', 'UserInfo Encryption Alg'],
-    ['userInfoEncryptedResponseEnc', 'oidcUserInfoEncryptedResponseEnc', 'UserInfo Encryption Enc'],
-    ['requestObjectSigningAlg',      'oidcRequestObjectSigningAlg',      'Request Object Signing Alg'],
-    ['requestObjectEncryptionAlg',   'oidcRequestObjectEncryptionAlg',   'Request Object Encryption Alg'],
-    ['requestObjectEncryptionEnc',   'oidcRequestObjectEncryptionEnc',   'Request Object Encryption Enc'],
-    ['tokenEndpointAuthSigningAlg',  'oidcTokenEndpointAuthSigningAlg',  'Token Endpoint Auth Signing Alg'],
   );
 
   my @meta_fields = (
     ['defaultMaxAge',  'oidcDefaultMaxAge',  'Default Max Age',    'number'],
-    ['requireAuthTime','oidcRequireAuthTime', 'Require Auth Time',  'text'],
     ['softwareId',     'oidcSoftwareId',      'Software ID',        'text'],
     ['softwareVersion','oidcSoftwareVersion', 'Software Version',   'text'],
   );
@@ -148,10 +138,19 @@
             <tr>
               <th class="ps-3">Client Secret</th>
               <td>
-                % if ($entry->get_value('oidcClientSecret')) {
-                  <span class="text-warning fst-italic">&lt;set&gt;</span>
-                % } else {
+                % my $stored_secret = $entry->get_value('oidcClientSecret') // '';
+                % if ($stored_secret eq '') {
                   <span class="text-muted">not set (public)</span>
+                % } elsif (App::Nisaba::WebUtil::client_secret_is_hashed($stored_secret)) {
+                  <span class="text-success fst-italic">&lt;stored hashed&gt;</span>
+                % } else {
+                  <span class="text-danger fst-italic">&lt;stored in cleartext&gt;</span>
+                  <form method="post" action="/oidc/<%= $clientId %>" class="d-inline"
+                        data-confirm="Replace the stored cleartext secret with a hash? The client keeps its existing secret and needs no reconfiguration.">
+                    <%= csrf_field %>
+                    <input type="hidden" name="action" value="hashSecret">
+                    <button class="btn btn-sm btn-link py-0 px-1">hash it</button>
+                  </form>
                 % }
               </td>
               <td class="text-end pe-3">
@@ -392,16 +391,12 @@
       <div class="card-footer">
         <small class="fw-bold d-block mb-1">Signing Key</small>
         <p class="text-muted small mb-0">
-          % my $alg = $entry->get_value('oidcIdTokenSignedResponseAlg') // 'RS256';
-          % if ($alg eq 'HS256') {
-            HS256 — ID tokens for this client are signed with its client secret.
-          % } else {
-            RS256 — ID tokens are signed with the
-            <a href="<%= url_for('oidc_index') %>">provider signing key</a>,
-            published at <code>/jwks</code>. It is shared by every client:
-            relying parties all verify against that one key set, so a key per
-            client would isolate nothing.
-          % }
+          RS256 — ID tokens are signed with the
+          <a href="<%= url_for('oidc_index') %>">provider signing key</a>,
+          published at <code>/jwks</code>. It is shared by every client:
+          relying parties all verify against that one key set, so a key per
+          client would isolate nothing. No shared secret is involved, so only
+          this provider can issue a token in a user's name.
         </p>
       </div>
     </div>
@@ -634,9 +629,8 @@
         % my $cur_alg = $entry->get_value($cf->[1]) // '';
         <select name="value" class="form-select">
           <option value="RS256" <%= $cur_alg eq 'RS256' ? 'selected' : '' %>>RS256</option>
-          <option value="HS256" <%= $cur_alg eq 'HS256' ? 'selected' : '' %>>HS256</option>
         </select>
-        <div class="form-text">HS256 requires a client secret; RS256 requires a signing key pair. Unsigned (<code>none</code>) ID tokens are not supported.</div>
+        <div class="form-text">RS256 is the only algorithm the provider signs with, using its own key. Unsigned (<code>none</code>) and HS256 ID tokens are not supported.</div>
         % } else {
         <input type="text" name="value" class="form-control"
                value="<%= $entry->get_value($cf->[1]) // '' %>"

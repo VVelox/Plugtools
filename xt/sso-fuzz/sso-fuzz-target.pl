@@ -264,6 +264,7 @@ sub install_mock_stubs {
 	my $alice = FuzzEntry->new(
 		_dn               => "uid=$CREDS{user},ou=users,dc=example,dc=com",
 		uid               => $CREDS{user},
+		entryUUID         => 'e7a1c0de-0000-4000-8000-00000000a11c',
 		displayName       => 'Alice Wonderland',
 		givenName         => 'Alice',
 		sn                => 'Wonderland',

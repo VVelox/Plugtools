@@ -8,8 +8,8 @@ In the world above, `mojo_nisaba_sso` is Nisaba's sukkal: an OpenID
 Connect provider. Applications never read her tablets — they send the
 user to the gate, the sukkal takes the introduction (password, TOTP,
 passkey), consults the rolls, and returns a sealed word that the
-petitioner is who they claim: an ID token signed with the client's
-registered key. Clients are registered from
+petitioner is who they claim: an ID token under the provider's own seal.
+Clients are registered from
 [the admin UI](web.md#oidc-clients--provisioning-the-sukkal) as
 `oidcRelyingParty` entries under `oidcbase`; the sukkal only reads
 them.
@@ -39,6 +39,7 @@ The endpoints...
 | `/revoke`                           | token revocation                            |
 | `/introspect`                       | token introspection                         |
 | `/sso/login`, `/sso/totp`, `/sso/consent` | the human-facing pages                |
+| `/sso/consents`                     | review and withdraw what was remembered     |
 | `/sso/passkeys/login/start`, `.../finish` | passkey login                         |
 | `/sso/logout`                       | end session                                 |
 
@@ -49,6 +50,13 @@ the user's `inetOrgPerson` attributes, with the rarer OIDC claims
 (nickname, picture, verified flags, address parts) from the
 [`oidcSubject` auxiliary class](schemas.md). The ID token carries the
 core identity claims; the full set is served at `/userinfo`.
+
+The name a client is given for a person is the directory's `entryUUID`,
+not their username. A name can be given up and given again to somebody
+else; the sukkal will not have the second person inherit the first
+one's accounts wherever they were known. The username is still told, as
+`preferred_username`, for anything that wants to greet them by it. Set
+`ssoSubjectAttribute=uid` to go back to usernames, knowing the risk.
 
 ## Standing at the gate
 
@@ -88,10 +96,18 @@ The seal is the provider's own: one RSA key, minted with the first
 registration, signing every RS256 token and published at `/jwks`. Not
 one key per client — every relying party checks against that same
 published set, so a key apiece would divide nothing while handing each
-of them a key that could forge for all the rest. HS256 clients are
-signed with their client secret instead, and `alg=none` is never issued
-under any circumstance. When the key is rotated from the admin UI, up to
-two old public keys stay published so tokens in flight keep verifying.
+of them a key that could forge for all the rest. RS256 is the only hand
+the sukkal writes in: `HS256` — which sealed with the client's own secret,
+and so let the client counterfeit the seal — is gone, and `alg=none` was
+never issued under any circumstance. When the key is rotated from the
+admin UI, up to two old public keys stay published so tokens in flight
+keep verifying.
+
+Because nothing signs with a client secret any more, no secret needs to be
+readable: `oidcClientSecret` holds a salted digest. The cleartext is shown
+once, when it is minted, and afterwards lives only in the client's own
+configuration. Secrets written before this still work, and the client page
+offers to convert one in place without the client noticing.
 
 Lifetimes are config: `ssoCodeLifetime` (600), `ssoTokenLifetime`
 (3600), `ssoIdTokenLifetime` (falls back to the access token lifetime),
@@ -115,8 +131,9 @@ port 8082). Two things matter more here than elsewhere...
 - **set `ssoIssuer`** to the public HTTPS base URL
   (`https://sso.example.com`, no path, no trailing slash). Everything
   in the discovery document hangs off it, and deriving it from the
-  `Host` header behind a proxy is a trap. The app warns at startup if
-  it is unset in production.
+  `Host` header behind a proxy is a trap — worse, it lets whoever sets
+  that header decide what the sukkal claims to be. The app refuses to
+  start in production without it.
 - **HTTPS end to end from the browser's view** — every token, code,
   and cookie crosses this wire.
 

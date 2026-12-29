@@ -5,10 +5,12 @@ use warnings;
 use Exporter 'import';
 use Mojo::Util                        ();
 use MIME::Base64                      ();
+use Digest::SHA                       ();
 use Crypt::PRNG                       ();
 use App::Nisaba::WebUtil::RateLimiter ();
 
-our @EXPORT_OK = qw(secure_compare random_b64url b64url_encode b64url_decode);
+our @EXPORT_OK = qw(secure_compare random_b64url b64url_encode b64url_decode
+	hash_client_secret client_secret_matches client_secret_is_hashed);
 
 =head1 NAME
 
@@ -90,6 +92,72 @@ sub random_b64url {
 }
 
 # --------------------------------------------------------------------------- #
+# OIDC client secrets
+# --------------------------------------------------------------------------- #
+
+=head2 hash_client_secret / client_secret_matches / client_secret_is_hashed
+
+    my $stored = hash_client_secret($secret);       # '{SSHA256}...'
+    client_secret_matches( $presented, $stored )    or <refuse>;
+    client_secret_is_hashed($stored)                or <warn the operator>;
+
+An OIDC client secret is only ever compared, never used as key material, so
+the directory has no reason to hold it in a form anyone can read back. These
+store and check it as a salted SHA-256 digest.
+
+The format is C<{SSHA256}> followed by base64 of the 32-byte digest with the
+16-byte salt appended, deliberately shaped like OpenLDAP's C<{SSHA}>
+C<userPassword> convention so it reads as a hashed credential to anyone
+inspecting the directory.
+
+A plain salted digest is enough here, rather than a slow KDF: the secrets this
+provider issues are 48 characters drawn by a CSPRNG from a 64-character
+alphabet, about 288 bits, so there is nothing to brute-force. The salt is there
+to keep identical secrets from looking identical, not to slow anything down.
+
+C<client_secret_matches> also accepts a stored value with no C<{SSHA256}>
+prefix, comparing it as cleartext, so a directory written before this existed
+keeps working. C<client_secret_is_hashed> is how the admin UI tells those
+entries apart and offers to convert them.
+
+Note this is only possible because ID tokens are signed with the provider's own
+RSA key. C<HS256> used the client secret as an HMAC key, which would have
+required recovering the cleartext and made hashing impossible.
+
+=cut
+
+sub hash_client_secret {
+	my ($secret) = @_;
+	my $salt = Crypt::PRNG::random_bytes(16);
+	return '{SSHA256}' . MIME::Base64::encode_base64( Digest::SHA::sha256( $secret . $salt ) . $salt, '' );
+}
+
+sub client_secret_matches {
+	my ( $presented, $stored ) = @_;
+	return 0 unless defined $presented && defined $stored && $stored ne '';
+
+	if ( $stored =~ /\A\{SSHA256\}(.*)\z/s ) {
+		my $raw = MIME::Base64::decode_base64($1);
+
+		# 32 bytes of digest and at least one byte of salt, or the value is
+		# truncated or corrupt — which must not compare equal to anything.
+		return 0 unless length($raw) > 32;
+
+		my $digest = substr $raw, 0, 32;
+		my $salt   = substr $raw, 32;
+		return secure_compare( Digest::SHA::sha256( $presented . $salt ), $digest );
+	} ## end if ( $stored =~ /\A\{SSHA256\}(.*)\z/s )
+
+	# Written before secrets were hashed.
+	return secure_compare( $presented, $stored );
+} ## end sub client_secret_matches
+
+sub client_secret_is_hashed {
+	my ($stored) = @_;
+	return ( defined $stored && $stored =~ /\A\{SSHA256\}/ ) ? 1 : 0;
+}
+
+# --------------------------------------------------------------------------- #
 # Common application startup
 # --------------------------------------------------------------------------- #
 
@@ -142,14 +210,31 @@ sub install_common_startup {
 		]
 	);
 
-	# Harden the session cookie: SameSite=Lax (explicit) and Secure (HTTPS-only).
-	# Lax still allows the top-level cross-site GET navigation an RP uses to
-	# reach the SSO app's /authorize. Secure is on by default; disable it for
-	# plain-HTTP development or testing with cookieSecure=0 in the config or
-	# NISABA_COOKIE_SECURE=0 in the env.
-	$app->sessions->samesite('Lax');
+	# Harden the session cookie: Secure (HTTPS-only) and an explicit SameSite.
+	# Secure is on by default; disable it for plain-HTTP development or testing
+	# with cookieSecure=0 in the config or NISABA_COOKIE_SECURE=0 in the env.
 	my $cookie_secure = $pt->{ini}->{''}->{cookieSecure} // $ENV{NISABA_COOKIE_SECURE} // 1;
 	$app->sessions->secure( $cookie_secure ? 1 : 0 );
+
+	# SameSite defaults to Lax, which is right for the admin and self-service
+	# apps: nothing legitimately reaches them from another site.
+	#
+	# The SSO app passes samesite => 'None', because being entered from another
+	# site is its entire job. Lax covers the top-level cross-site GET an RP uses
+	# to reach /authorize, but not the cross-site POST that OIDC Core 3.1.2.1
+	# also requires the authorization endpoint to accept: the cookie is
+	# withheld, the provider sees no session, and the user is made to log in
+	# again on every request from such a relying party.
+	#
+	# Dropping SameSite is not what protects those endpoints anyway — the
+	# origin check and the per-session synchronizer token are (see
+	# App::Nisaba::WebCSRF), and they apply to the login and consent forms
+	# regardless. Browsers reject SameSite=None without Secure, so an instance
+	# running plain HTTP falls back to Lax rather than emitting a cookie that
+	# is discarded outright.
+	my $samesite = $opts{samesite} // 'Lax';
+	$samesite = 'Lax' if $samesite eq 'None' && !$cookie_secure;
+	$app->sessions->samesite($samesite);
 
 	# Helper to access the App::Nisaba instance
 	$app->helper( pt => sub { $pt } );
@@ -180,6 +265,9 @@ sub install_common_startup {
 	my @csrf_opts = $opts{csrf_exempt_paths} ? ( exempt_paths => $opts{csrf_exempt_paths} ) : ();
 	App::Nisaba::WebCSRF::install_origin_check( $app, @csrf_opts );
 	App::Nisaba::WebCSRF::install_token_check( $app, @csrf_opts );
+
+	# Response headers that constrain what a browser will do with our pages.
+	install_security_headers($app);
 
 	# Brute-force rate limiting for the auth endpoints.
 	install_rate_limiter($app);
@@ -466,6 +554,79 @@ sub handle_passkey_login_finish {
 # Rate limiting
 # --------------------------------------------------------------------------- #
 
+=head2 install_security_headers
+
+    App::Nisaba::WebUtil::install_security_headers($app);
+
+Adds the response headers that tell a browser what it may do with our pages,
+on every response from the given app:
+
+=over 4
+
+=item * C<X-Frame-Options: DENY> and C<frame-ancestors 'none'> :: the pages
+must never be framed. This matters most for the SSO consent screen: framed,
+its "Allow" button can be clickjacked, and durably so, since the same click
+can tick "remember this decision".
+
+=item * C<form-action 'self'> and C<base-uri 'none'> :: an injected form or
+C<< <base> >> tag cannot redirect a submission somewhere else.
+
+=item * C<X-Content-Type-Options: nosniff> :: no MIME sniffing.
+
+=item * C<Referrer-Policy: same-origin> :: URLs stay inside the origin, so an
+authorization request's parameters are not handed to the relying party in a
+C<Referer>. Same-origin requests still carry the full referrer, which the
+CSRF origin check falls back to.
+
+=item * C<Strict-Transport-Security> :: only on requests that actually arrived
+over HTTPS, so a plain-HTTP development instance does not pin itself.
+
+=back
+
+The script and style policies allow C<'unsafe-inline'>: the templates carry
+inline C<< <script> >> blocks, inline styles and a few C<onclick> handlers, so
+a stricter policy would silently break the UI rather than protect it. The
+directives that do the work here are the framing, form-action and base-uri
+ones, which hold regardless.
+
+=cut
+
+sub install_security_headers {
+	my ($app) = @_;
+
+	my $csp = join '; ',
+		q{default-src 'self'},
+		q{script-src 'self' 'unsafe-inline'},
+		q{style-src 'self' 'unsafe-inline'},
+		# Client logo URIs are arbitrary https images, and the TOTP enrolment QR
+		# code is a data: URI.
+		q{img-src 'self' data: https:},
+		q{connect-src 'self'},
+		q{form-action 'self'},
+		q{frame-ancestors 'none'},
+		q{base-uri 'none'},
+		q{object-src 'none'};
+
+	$app->hook(
+		after_dispatch => sub {
+			my ($c) = @_;
+			my $headers = $c->res->headers;
+
+			$headers->header( 'Content-Security-Policy' => $csp );
+			$headers->header( 'X-Frame-Options'         => 'DENY' );
+			$headers->header( 'X-Content-Type-Options'  => 'nosniff' );
+			$headers->header( 'Referrer-Policy'         => 'same-origin' );
+
+			# HSTS is meaningless — and, on a development instance, actively
+			# unhelpful — unless this request really came in over TLS.
+			$headers->strict_transport_security('max-age=31536000; includeSubDomains')
+				if ( $c->req->url->to_abs->scheme // '' ) eq 'https';
+		}
+	);
+
+	return 1;
+} ## end sub install_security_headers
+
 =head2 install_rate_limiter
 
     App::Nisaba::WebUtil::install_rate_limiter($app);
@@ -721,14 +882,26 @@ sub _rl_render_block {
 	$c->res->headers->header( 'Retry-After' => $retry_after_seconds );
 
 	if ( $render->{json} ) {
+		# Error codes from the IANA OAuth Extensions Error Registry rather than
+		# invented ones: a client parsing an OAuth error response has no idea
+		# what 'too_many_requests' means. slow_down (RFC 8628 Section 3.5) is
+		# the registered "you are going too fast", and temporarily_unavailable
+		# (RFC 6749 Section 4.1.2.1) the registered "try again later". The HTTP
+		# status and Retry-After carry the same message for anything that does
+		# not read the body.
 		return $c->render(
 			json => {
-				error       => ( $result->{unavailable} ? 'service_unavailable' : 'too_many_requests' ),
+				error             => ( $result->{unavailable} ? 'temporarily_unavailable' : 'slow_down' ),
+				error_description => (
+					$result->{unavailable}
+					? 'The service is temporarily unavailable.'
+					: 'Too many failed attempts; retry after the interval given in Retry-After.'
+				),
 				retry_after => ( $retry_after_seconds + 0 ),
 			},
 			status => $status,
 		);
-	}
+	} ## end if ( $render->{json} )
 
 	my $message
 		= $result->{unavailable}

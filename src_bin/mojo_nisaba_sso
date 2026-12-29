@@ -47,13 +47,17 @@ the C<refresh_token> grant type.
 =item * Token revocation (RFC 7009) and introspection (RFC 7662).
 
 =item * OIDC C<prompt> and C<max_age> handling, including C<prompt=none>
-silent authentication.
+silent authentication, and C<id_token_hint> — a request naming a different
+End-User than the session holds is not answered as that session's user.
+
+=item * RFC 9207: every authorization response names the issuer, so a relying
+party talking to more than one provider cannot be fed a code from another.
 
 =item * Per-user remembered consent ("remember this decision"), so
 returning users and silent renewals skip the consent screen.
 
-=item * RP-initiated logout, per-client RSA/HMAC ID-token signing with key
-rotation, and brute-force rate limiting on the authentication and token
+=item * RP-initiated logout, RS256 ID-token signing with the provider's own key
+and key rotation, and brute-force rate limiting on the authentication and token
 endpoints.
 
 =back
@@ -64,10 +68,11 @@ Standard OIDC endpoints:
     /authorize                          Authorization endpoint
     /token                              Token endpoint
     /userinfo                           UserInfo endpoint
-    /jwks                               JSON Web Key Set (public keys)
+    /jwks                               JSON Web Key Set (provider public keys)
     /revoke                             Token revocation (RFC 7009)
     /introspect                         Token introspection (RFC 7662)
     /sso/logout                         End-session (RP-initiated logout)
+    /sso/consents                       Review and withdraw remembered consents
 
 All standard Mojolicious server commands (C<daemon>, C<prefork>, etc.)
 are supported after any C<--pt-config> argument.
@@ -101,14 +106,20 @@ for the SSO provider to start.
 =head2 ssoIssuer
 
 The issuer identifier for this OpenID Provider: the public base URL of the
-SSO provider (e.g. C<https://sso.example.com>). B<Set this in production.>
-When unset the issuer is derived from each request's Host header, which
-behind a reverse proxy produces an issuer relying parties will reject
-(C<iss> mismatch). The value must not contain a path component or a
-trailing slash — the provider's routes are mounted at the server root, so
-an issuer like C<https://example.com/sso> would advertise endpoints that
-do not exist. The provider logs a warning at startup for each of these
-misconfigurations (the unset case only in production mode).
+SSO provider (e.g. C<https://sso.example.com>). B<Required in production:
+the provider refuses to start without it.>
+
+When unset the issuer is derived from each request's Host header. That
+hands whoever controls that header the choice of what this provider claims
+to be — the issuer goes into every ID token it signs and into the
+discovery document — and behind a reverse proxy it produces an issuer
+relying parties reject outright (C<iss> mismatch). Development mode keeps
+the derivation, so an ad-hoc instance still runs without configuration.
+
+The value must not contain a path component or a trailing slash — the
+provider's routes are mounted at the server root, so an issuer like
+C<https://example.com/sso> would advertise endpoints that do not exist.
+The provider logs a warning at startup for each of these.
 
 =head2 ssoCodeLifetime
 
@@ -136,9 +147,34 @@ seconds. Defaults to C<0>: remembered consents do not expire.
 
 =head2 ssoRequirePkce
 
-Require PKCE with the S256 method for public clients (those that cannot
-authenticate at the token endpoint). Defaults to C<1>. Disabling this is
-strongly discouraged; it exists only for legacy public clients.
+Require PKCE for public clients (those that cannot authenticate at the
+token endpoint). Defaults to C<1>. Disabling this is strongly discouraged;
+it exists only for legacy public clients.
+
+C<S256> is the only challenge method accepted, from any client, whatever
+this is set to. C<plain> sends the challenge and the verifier as the same
+value, so anyone who can intercept the authorization request already holds
+what is needed to redeem the code — it defends against nothing, and
+discovery advertises S256 alone.
+
+=head2 ssoSubjectAttribute
+
+The LDAP attribute published as the C<sub> claim. Defaults to
+C<entryUUID>.
+
+OIDC Core requires a subject that is never reassigned: relying parties key
+their local accounts on it, so if a deleted username can later be handed to
+somebody else, the new holder silently inherits every account the old one
+had, at every relying party. Usernames get recycled; C<entryUUID> does not.
+
+Set this to C<uid> to publish usernames instead — friendlier to read and to
+migrate to, at the cost of that hazard. A user with no value for the
+configured attribute gets no token at all rather than one carrying a
+recyclable identifier, so a misconfiguration here fails loudly.
+
+The username remains available to relying parties as the
+C<preferred_username> claim, and internally nothing else changes: sessions,
+consent records and grants are still keyed by username.
 
 =head2 Rate limiting
 
@@ -209,7 +245,7 @@ to C<300>. Set to C<0> to disable.
 =head1 ENDPOINTS
 
     /.well-known/openid-configuration   OIDC Discovery document
-    /jwks                               JSON Web Key Set (public keys)
+    /jwks                               JSON Web Key Set (provider public keys)
     /authorize                          Authorization endpoint
     /token                              Token endpoint (code + refresh grants)
     /userinfo                           UserInfo endpoint
@@ -238,6 +274,24 @@ registration fields are not just metadata — the provider enforces them:
 An authorization request's C<redirect_uri> must exactly match one of the
 registered redirect URIs; there is no prefix or wildcard matching.
 
+What may be registered depends on the client's application type. A C<web>
+client's redirect URIs must use C<https> and may not be localhost (OIDC
+Registration 2); a C<native> client may register a loopback C<http> URI or a
+private-use scheme such as C<com.example.app:/callback>. Neither may carry a
+fragment (OIDC Core 3.1.2.1), and schemes that cannot receive an
+authorization code at all — C<javascript:>, C<data:> and friends — are
+refused outright. The same rules apply to post-logout redirect URIs.
+
+The informational URIs (client, logo, policy, terms) are constrained to
+C<http>/C<https> for the same reason: they are rendered as links and images
+on the consent screen, in the provider's own origin.
+
+=head2 Response types
+
+Registered C<oidcResponseType> values are an allow-list. Only C<code> is
+implemented, so a client registered without it cannot use the authorization
+endpoint.
+
 =head2 Scopes are an allow-list
 
 A client may only request scopes its registration grants. C<openid>
@@ -259,7 +313,27 @@ is required at the authorization endpoint instead). Only these three
 methods are implemented; a client registered for anything else (e.g.
 C<private_key_jwt>) is refused at the token endpoint.
 
+=head2 Client secrets
+
+C<oidcClientSecret> holds a salted SHA-256 digest, written as
+C<{SSHA256}...> in the manner of OpenLDAP's C<userPassword>. The cleartext
+is shown once, when the secret is generated, and after that exists only in
+the relying party's configuration — nothing in the provider ever needs it
+back. That is only true because ID tokens are signed with the provider's
+own key: C<HS256> used the secret as an HMAC key and would have made this
+impossible.
+
+A secret stored before this — plain text in the directory — still
+authenticates, so an existing installation keeps working. The client page
+marks such entries and offers to convert one in place, which keeps the
+secret the relying party already has and needs no reconfiguration at its
+end. Regenerating a secret produces a hashed one either way.
+
 =head2 Grant types
+
+Registered grant types are enforced at both endpoints: a client registered
+without C<authorization_code> cannot use the code flow at all. A registration
+with no grant types listed is treated as the default, C<authorization_code>.
 
 Adding C<refresh_token> to the registered grant types is the opt-in for
 refresh tokens: such clients receive a C<refresh_token> in the token
@@ -284,9 +358,18 @@ from a stolen token.
 
 =head2 Signing algorithm and keys
 
-Each client chooses how its ID tokens are signed: C<RS256> (the default
-when unset) signs with the provider's RSA key; C<HS256> signs with that
-client's own secret.
+ID tokens are signed with C<RS256>, and only C<RS256>. A client registered
+for anything else — C<HS256>, C<none> — gets no token at all rather than one
+signed some other way.
+
+C<HS256> was supported and was removed. It signed with the client secret,
+which made that secret a symmetric key: the relying party could mint ID
+tokens indistinguishable from the provider's for its own audience, so a token
+was no longer evidence of anything to a third party; the secret could not be
+stored hashed, because signing needs it back; and having two algorithms with
+two kinds of key is what made algorithm confusion reachable at all. Nothing
+was lost by removing it — the authorization code flow already requires every
+relying party to reach C</token>, so it can reach C</jwks> just as easily.
 
 There is one RS256 signing key for the whole provider, stored as the
 C<oidcProvider> entry under C<oidcbase> and published at C</jwks>. That
@@ -301,6 +384,17 @@ The key is generated with the first client registration. The "Rotate
 Key" action on the OIDC client list B<rotates> rather than replaces: the
 new key signs from then on, while up to two previous public keys stay
 published so ID tokens issued before the rotation keep verifying.
+
+=head2 Registration fields the provider does not act on
+
+The schema carries the full RFC 7591 vocabulary, but the admin UI only offers
+the fields the provider enforces. Subject types (C<pairwise>), sector
+identifiers, client JWKS URIs, JWE encryption of ID tokens or UserInfo
+responses, signed UserInfo responses, request-object algorithms and the
+C<*_jwt> token endpoint auth signing algorithm are all unimplemented, so no
+control writes one. An operator who could set C<id_token_encrypted_response_alg>
+would reasonably conclude their ID tokens were encrypted, and they would not
+be. Entries that already carry such a value keep it; nothing reads it.
 
 =head2 Default max age
 
@@ -336,6 +430,12 @@ Both records are filed against the user as well as the client. An SSO
 session outlives the account that started it — signing in again at
 C</sso/login> replaces the session's user without ending the session — so
 a consent one user granted is never read on behalf of another.
+
+A remembered consent outlives the browser session and, with the default
+C<ssoConsentLifetime> of 0, never expires by itself. C</sso/consents>
+lists what the signed-in user has granted and lets them withdraw any of
+it; withdrawing drops both the durable record and the session's copy, so
+the client asks again on its next request.
 
 =head1 SCOPES AND CLAIMS
 

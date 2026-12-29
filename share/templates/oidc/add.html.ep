@@ -33,9 +33,13 @@
           <label class="form-label">Signing Algorithm</label>
           <select name="signingAlg" class="form-select">
             <option value="RS256" selected>RS256</option>
-            <option value="HS256">HS256</option>
           </select>
-          <div class="form-text"><code>RS256</code> signs with an RSA key pair generated for this client (published at <code>/jwks</code>). <code>HS256</code> uses the client secret (HMAC), so it requires a confidential client.</div>
+          <div class="form-text">
+            ID tokens are signed with the provider's RSA key, published at
+            <code>/jwks</code>. Relying parties fetch it from the discovery
+            document; no shared secret is involved, so only this provider can
+            issue a token in your users' names.
+          </div>
         </div>
         <div class="col">
           <label class="form-label">Client Type</label>
@@ -97,15 +101,11 @@
               <option value="web" selected>web</option>
               <option value="native">native</option>
             </select>
-            <div class="form-text"><code>web</code> for browser apps, <code>native</code> for mobile/desktop.</div>
-          </div>
-          <div class="col">
-            <label class="form-label">Subject Type</label>
-            <select name="subjectType" class="form-select">
-              <option value="public" selected>public</option>
-              <option value="pairwise">pairwise</option>
-            </select>
-            <div class="form-text"><code>public</code> uses the same <code>sub</code> for all clients. <code>pairwise</code> gives each client a unique <code>sub</code>.</div>
+            <div class="form-text">
+              <code>web</code> for browser apps — redirect URIs must be
+              <code>https</code> and not localhost. <code>native</code> for
+              mobile/desktop, which may use a loopback or private-use scheme.
+            </div>
           </div>
         </div>
 
@@ -130,19 +130,3 @@
   </div>
 </div>
 
-<script>
-(function () {
-  // Public clients have no secret, so HS256 (HMAC with the secret) cannot work.
-  var typeSel = document.querySelector('select[name="clientType"]');
-  var algSel  = document.querySelector('select[name="signingAlg"]');
-  if (!typeSel || !algSel) return;
-  var hs256 = algSel.querySelector('option[value="HS256"]');
-  function sync() {
-    var pub = typeSel.value === 'public';
-    hs256.disabled = pub;
-    if (pub && algSel.value === 'HS256') algSel.value = 'RS256';
-  }
-  typeSel.addEventListener('change', sync);
-  sync();
-})();
-</script>

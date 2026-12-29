@@ -8,12 +8,14 @@ use NisabaWebTest;
 use Test::More;
 use Mojo::Util ();
 use Test::Mojo;
+use App::Nisaba::WebUtil ();
 
 eval { require App::Nisaba::Web };
 plan skip_all => "App::Nisaba::Web failed to load: $@" if $@;
 
-# A client with a secret, so HS256 updates are not vetoed for lack of one.
-# Signing keys are the provider's, not the client's.
+# A client with a secret, so the auth-method vetoes have something to check.
+# Signing keys are the provider's, not the client's; the stored secret here is
+# deliberately cleartext, standing in for a directory written before hashing.
 my $client = FakeEntry->new(
 	oidcClientId                 => 'testclient',
 	oidcClientSecret             => 'sekret',
@@ -116,6 +118,25 @@ for my $method (qw(private_key_jwt client_secret_jwt bogus_method)) {
 	is( scalar(@updated), 0, "no update written for unimplemented auth method '$method'" );
 }
 
+# ── update: 'none' cannot be set while a secret is stored ────────────────────
+# The provider reads 'none' as "this client cannot authenticate, so do not ask
+# it to". Leaving a secret behind means the token endpoint accepts anyone
+# presenting that client_id while the entry still looks credentialled.
+
+@updated = ();
+$t->post_ok( '/oidc/testclient', form => { action => 'authMethod', value => 'none' } )
+	->status_is(302)
+	->header_like( Location => qr{/oidc/testclient}, "auth method 'none' bounces back while a secret exists" );
+is( scalar(@updated), 0, "no update written for 'none' on a client that still has a secret" );
+
+{
+	local $client->{attrs}{oidcClientSecret}             = '';
+	local $client->{attrs}{oidcIdTokenSignedResponseAlg} = 'RS256';
+	@updated = ();
+	$t->post_ok( '/oidc/testclient', form => { action => 'authMethod', value => 'none' } )->status_is(302);
+	is( scalar(@updated), 1, "'none' is accepted once the secret is gone" );
+}
+
 # ── provider keys: rotation replaces nothing, it prepends ────────────────────
 # There is one signing key set for the whole provider — every relying party
 # validates against the single published set, so a key per client would
@@ -193,8 +214,10 @@ $t->post_ok(
 )->status_is( 200, 'create renders the client page directly' );
 
 is( scalar(@added), 1, 'one client created' );
-like( $added[0]{clientId},     qr/^[a-z0-9]{24}$/,      'client ID is auto-generated' );
-like( $added[0]{clientSecret}, qr/^[A-Za-z0-9_-]{48}$/, 'confidential client gets a generated secret' );
+like( $added[0]{clientId}, qr/^[a-z0-9]{24}$/, 'client ID is auto-generated' );
+# The directory gets a salted digest, never the secret itself.
+like( $added[0]{clientSecret}, qr/^\{SSHA256\}[A-Za-z0-9+\/=]+$/, 'the stored client secret is hashed' );
+unlike( $added[0]{clientSecret}, qr/^[A-Za-z0-9_-]{48}$/, 'and is not the cleartext secret' );
 is( $added[0]{authMethod},               'client_secret_basic', 'confidential default auth method' );
 is( $added[0]{idTokenSignedResponseAlg}, 'RS256',               'signing algorithm stored' );
 is_deeply(
@@ -205,7 +228,12 @@ is_deeply(
 is_deeply( $added[0]{scopes},     [qw(openid profile email)],             'scopes stored as the allow-list' );
 is_deeply( $added[0]{grantTypes}, [qw(authorization_code refresh_token)], 'grant types stored' );
 
-like( $t->tx->res->body, qr/\Q$added[0]{clientSecret}\E/, 'the one-time client secret is shown in the response' );
+# The cleartext exists only in this one response, for the admin to copy.
+my ($shown_secret) = $t->tx->res->body =~ /id="new-client-secret"\s+value="([A-Za-z0-9_-]{48})"/;
+ok( $shown_secret, 'the one-time cleartext secret is shown in the response' );
+ok( App::Nisaba::WebUtil::client_secret_matches( $shown_secret, $added[0]{clientSecret} ),
+	'and the stored digest is the digest of it' );
+unlike( $t->tx->res->body, qr/\Q$added[0]{clientSecret}\E/, 'the digest itself is not rendered' );
 
 # Registering a client does not mint a key for it — the provider already has
 # one, and it is what signs.
@@ -275,8 +303,11 @@ $t->post_ok( '/oidc/testclient', form => { action => 'regenerateSecret' } )
 	->status_is( 200, 'regenerateSecret renders the client page directly' );
 my ($sec_update) = grep { $_->{attribute} eq 'oidcClientSecret' } @updated;
 ok( $sec_update, 'regenerateSecret wrote a new secret' );
-like( $sec_update->{value}, qr/^[A-Za-z0-9_-]{48}$/,      'new secret has the expected shape' );
-like( $t->tx->res->body,    qr/\Q$sec_update->{value}\E/, 'the one-time secret is shown in the response' );
+like( $sec_update->{value}, qr/^\{SSHA256\}/, 'the regenerated secret is stored hashed' );
+my ($shown_regen) = $t->tx->res->body =~ /id="new-client-secret"\s+value="([A-Za-z0-9_-]{48})"/;
+ok( $shown_regen, 'the one-time cleartext secret is shown in the response' );
+ok( App::Nisaba::WebUtil::client_secret_matches( $shown_regen, $sec_update->{value} ),
+	'and the stored digest is the digest of it' );
 
 # ── update: multi-value add/remove actions ────────────────────────────────────
 
@@ -315,6 +346,155 @@ is( scalar(@multi_added), 0, 'no value written for a redirect URI containing whi
 $t->post_ok( '/oidc/testclient', form => { action => 'postLogoutRedirectURI_add', value => 'not-a-uri' } )
 	->status_is(302);
 is( scalar(@multi_added), 0, 'no value written for a relative post-logout redirect URI' );
+
+# ── redirect URIs: schemes that cannot receive a code are refused ────────────
+# javascript: is the one that matters — it reaches an href in the admin UI —
+# but none of these can carry an authorization code anywhere.
+
+for my $bad ( 'javascript:alert(1)', 'data:text/html,<script>alert(1)</script>',
+	'vbscript:msgbox', 'file:///etc/passwd', )
+{
+	@multi_added = ();
+	$t->post_ok( '/oidc/testclient', form => { action => 'redirectURI_add', value => $bad } )->status_is(302);
+	is( scalar(@multi_added), 0, "no value written for redirect URI '$bad'" );
+}
+
+# OIDC Core 3.1.2.1: a redirect_uri MUST NOT carry a fragment.
+@multi_added = ();
+$t->post_ok( '/oidc/testclient', form => { action => 'redirectURI_add', value => 'https://app.example.com/cb#frag' } )
+	->status_is(302);
+is( scalar(@multi_added), 0, 'no value written for a redirect URI with a fragment' );
+
+# OIDC Registration 2: a web client's redirect URIs must be https, not
+# localhost. The fixture client has no oidcApplicationType, which defaults to
+# web.
+for my $bad ( 'http://app.example.com/cb', 'https://localhost:8080/cb', 'https://127.0.0.1/cb' ) {
+	@multi_added = ();
+	$t->post_ok( '/oidc/testclient', form => { action => 'redirectURI_add', value => $bad } )->status_is(302);
+	is( scalar(@multi_added), 0, "no value written for web-client redirect URI '$bad'" );
+}
+
+# A native client may use a loopback or private-use scheme.
+{
+	local $client->{attrs}{oidcApplicationType} = 'native';
+	for my $good ( 'http://127.0.0.1:8080/cb', 'com.example.app:/oauth' ) {
+		@multi_added = ();
+		$t->post_ok( '/oidc/testclient', form => { action => 'redirectURI_add', value => $good } )->status_is(302);
+		is( scalar(@multi_added), 1, "native client may register '$good'" );
+	}
+}
+
+# The same rules apply to post-logout redirect URIs; the browser lands there too.
+@multi_added = ();
+$t->post_ok( '/oidc/testclient', form => { action => 'postLogoutRedirectURI_add', value => 'javascript:alert(1)' } )
+	->status_is(302);
+is( scalar(@multi_added), 0, 'no value written for a javascript: post-logout redirect URI' );
+
+# ── display URIs are constrained to http(s) ──────────────────────────────────
+# These are rendered as an href or an img src on the SSO consent screen, in the
+# origin that holds the session cookie. HTML escaping leaves javascript:
+# untouched, so refusing it on write is what stops an OIDC admin turning a
+# client registration into stored XSS.
+
+for my $field (qw(clientURI logoURI policyURI tosURI)) {
+	@updated = ();
+	$t->post_ok( '/oidc/testclient', form => { action => $field, value => 'javascript:alert(document.cookie)' } )
+		->status_is(302)
+		->header_like( Location => qr{/oidc/testclient}, "$field: javascript: bounces back" );
+	is( scalar(@updated), 0, "no update written for a javascript: $field" );
+
+	@updated = ();
+	$t->post_ok( '/oidc/testclient', form => { action => $field, value => 'https://app.example.com/x' } )
+		->status_is(302);
+	is( scalar(@updated), 1, "$field accepts an https URL" );
+
+	# Clearing an optional field stays allowed.
+	@updated = ();
+	$t->post_ok( '/oidc/testclient', form => { action => $field, value => '' } )->status_is(302);
+	is( scalar(@updated), 1, "$field can still be cleared" );
+} ## end for my $field (qw(clientURI logoURI policyURI tosURI))
+
+# ── registration fields the provider does not act on are not offered ─────────
+# A control that writes a value nothing reads is worse than no control: an
+# operator who sets an ID-token encryption algorithm has every reason to
+# believe their tokens are encrypted, and they are not.
+
+for my $unimplemented (
+	qw(subjectType sectorIdentifierURI jwksURI requireAuthTime initiateLoginURI
+	idTokenEncryptedResponseAlg idTokenEncryptedResponseEnc
+	userInfoSignedResponseAlg userInfoEncryptedResponseAlg userInfoEncryptedResponseEnc
+	requestObjectSigningAlg requestObjectEncryptionAlg requestObjectEncryptionEnc
+	tokenEndpointAuthSigningAlg)
+	)
+{
+	@updated = ();
+	$t->post_ok( '/oidc/testclient', form => { action => $unimplemented, value => 'whatever' } )->status_is(302);
+	is( scalar(@updated), 0, "'$unimplemented' is not a settable field" );
+} ## end for my $unimplemented ( qw(subjectType sectorIdentifierURI jwksURI requireAuthTime initiateLoginURI...))
+
+$t->get_ok('/oidc/testclient')
+	->status_is(200)
+	->content_unlike( qr/modal-idTokenEncryptedResponseAlg/, 'the client page offers no ID-token encryption control' )
+	->content_unlike( qr/modal-subjectType/,                 'the client page offers no subject type control' )
+	->content_unlike( qr/modal-jwksURI/,                     'the client page offers no client JWKS URI control' );
+
+# ── application type gates the redirect URI rules ────────────────────────────
+
+@updated = ();
+$t->post_ok( '/oidc/testclient', form => { action => 'applicationType', value => 'desktop' } )->status_is(302);
+is( scalar(@updated), 0, 'an unknown application type is refused' );
+
+{
+	# Switching to web has to leave the already-registered URIs valid.
+	local $client->{attrs}{oidcApplicationType} = 'native';
+	local $client->{attrs}{oidcRedirectURI}     = ['http://127.0.0.1:8080/cb'];
+	@updated = ();
+	$t->post_ok( '/oidc/testclient', form => { action => 'applicationType', value => 'web' } )->status_is(302);
+	is( scalar(@updated), 0, 'cannot switch to web while a loopback redirect URI is registered' );
+}
+
+# ── an admin-supplied secret is hashed too ───────────────────────────────────
+
+@updated = ();
+$t->post_ok( '/oidc/testclient', form => { action => 'clientSecret', value => 'chosen-by-hand' } )->status_is(302);
+is( scalar(@updated), 1, 'an admin-set secret is written' );
+like( $updated[0]{value}, qr/^\{SSHA256\}/, 'and is hashed on the way in' );
+ok( App::Nisaba::WebUtil::client_secret_matches( 'chosen-by-hand', $updated[0]{value} ),
+	'the stored digest is the digest of what was typed' );
+
+# ── converting a legacy cleartext secret in place ────────────────────────────
+# The relying party keeps the secret it already has; only the directory
+# representation changes. The fixture's 'sekret' is cleartext.
+
+@updated = ();
+$t->post_ok( '/oidc/testclient', form => { action => 'hashSecret' } )
+	->status_is(302)
+	->header_like( Location => qr{/oidc/testclient}, 'hashing in place returns to the client' );
+is( scalar(@updated), 1, 'the secret was rewritten' );
+like( $updated[0]{value}, qr/^\{SSHA256\}/, 'as a hash' );
+ok(
+	App::Nisaba::WebUtil::client_secret_matches( 'sekret', $updated[0]{value} ),
+	'of the secret the client already had, so it needs no reconfiguration'
+);
+
+# The client page flags a cleartext secret and offers the conversion.
+$t->get_ok('/oidc/testclient')
+	->status_is(200)
+	->content_like( qr/stored in cleartext/, 'a cleartext secret is flagged on the client page' )
+	->content_like( qr/value="hashSecret"/,  'with a control to convert it' );
+
+# Nothing to convert once it is hashed.
+{
+	local $client->{attrs}{oidcClientSecret} = App::Nisaba::WebUtil::hash_client_secret('sekret');
+	@updated = ();
+	$t->post_ok( '/oidc/testclient', form => { action => 'hashSecret' } )->status_is(302);
+	is( scalar(@updated), 0, 'an already-hashed secret is not rewritten' );
+
+	$t->get_ok('/oidc/testclient')
+		->status_is(200)
+		->content_like( qr/stored hashed/, 'a hashed secret is shown as such' )
+		->content_unlike( qr/value="hashSecret"/, 'and offers no conversion' );
+}
 
 # ── delete ────────────────────────────────────────────────────────────────────
 

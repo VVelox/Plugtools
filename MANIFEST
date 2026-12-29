@@ -70,6 +70,7 @@ share/templates/selfservice/login.html.ep
 share/templates/selfservice/reset.html.ep
 share/templates/selfservice/totp_challenge.html.ep
 share/templates/sso/consent.html.ep
+share/templates/sso/consents.html.ep
 share/templates/sso/error.html.ep
 share/templates/sso/login.html.ep
 share/templates/sso/logout.html.ep

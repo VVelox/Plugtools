@@ -35,11 +35,17 @@ the same grant) and introspection (RFC 7662), C<prompt>/C<max_age> handling
 including C<prompt=none> silent authentication, per-user remembered consent,
 RP-initiated logout, and ID-token signing with key rotation.
 
-RS256 ID tokens are signed with a single provider key (the C<oidcProvider>
+ID tokens are signed with RS256 and a single provider key (the C<oidcProvider>
 entry under C<oidcbase>), published at C</jwks>. Relying parties all validate
 against that one key set, so a key per client would give no isolation while
 multiplying the private keys able to forge a token for every other client.
-C<HS256> clients are signed with their own client secret instead.
+
+RS256 is the only algorithm served. C<HS256> was removed: it signed with the
+client secret, which let the relying party mint its own ID tokens, kept the
+secret from being stored hashed, and gave algorithm confusion somewhere to
+happen. Client secrets are consequently stored as salted digests
+(C<{SSHA256}...>) and never needed in cleartext; values written before that
+still authenticate.
 
 Request objects (the C<request> and C<request_uri> parameters, OIDC Core 6)
 and the C<claims> request parameter are not implemented. The authorization
@@ -61,9 +67,12 @@ Read from the App::Nisaba INI config (default section).
 =over 4
 
 =item * ssoIssuer - the public base URL of this provider, e.g.
-C<https://sso.example.com>. B<Set this in production.> When unset the issuer
-is derived from each request's Host header, which behind a reverse proxy
-produces an issuer relying parties will reject (C<iss> mismatch). The value
+C<https://sso.example.com>. B<Required in production: the app refuses to
+start without it.> When unset the issuer is derived from each request's Host
+header, which hands whoever controls that header the choice of what this
+provider claims to be, in every ID token it signs — and behind a reverse proxy
+it produces an issuer relying parties reject outright (C<iss> mismatch).
+Development mode keeps the derivation so an ad-hoc instance still runs. The value
 must not contain a path component: the provider's routes are mounted at the
 server root, so an issuer like C<https://example.com/sso> would advertise
 endpoints that do not exist. Serve the provider on its own hostname.
@@ -82,10 +91,21 @@ every use. The lifetime is absolute, measured from the original
 authorization: rotation does not extend it.
 
 =item * ssoConsentLifetime - how long a remembered ("remember this decision")
-consent lasts, in seconds. Default 0: remembered consents do not expire.
+consent lasts, in seconds. Default 0: remembered consents do not expire, which
+is why C</sso/consents> exists for the End-User to review and withdraw them.
 
-=item * ssoRequirePkce - require PKCE (S256) for public clients (default 1;
-disabling is strongly discouraged).
+=item * ssoRequirePkce - require PKCE for public clients (default 1; disabling
+is strongly discouraged). C<S256> is the only challenge method accepted from
+any client: C<plain> sends the challenge and the verifier as the same value,
+so it defends against nothing.
+
+=item * ssoSubjectAttribute - the LDAP attribute published as the C<sub>
+claim, default C<entryUUID>. OIDC Core requires a subject that is never
+reassigned: usernames get recycled, and the next holder of a recycled name
+would inherit every relying-party account the previous one had. Set it to
+C<uid> to publish usernames instead, accepting that. An entry with no value
+for the configured attribute gets no token at all, rather than one carrying a
+recyclable identifier.
 
 =item * ssoStorageBackend / ssoStoragePath / ssoStorageCleanupInterval - the
 shared grant store, see L<App::Nisaba::WebSSO::Storage>.
@@ -175,13 +195,36 @@ sub startup {
 		$self,
 		app_description   => 'App::Nisaba::WebSSO (OIDC provider)',
 		csrf_exempt_paths => [ '/authorize', '/token', '/userinfo', '/revoke', '/introspect', '/sso/logout' ],
+
+		# Being entered from another site is what an SSO provider is for. Lax
+		# would withhold the session cookie from the cross-site POST that OIDC
+		# Core requires /authorize to accept, making those relying parties'
+		# users log in again on every request. The origin check and the
+		# synchronizer token are what actually guard the forms here; see
+		# install_common_startup. Falls back to Lax when the cookie is not
+		# Secure, since browsers discard SameSite=None cookies that are not.
+		samesite => 'None',
 	);
 
 	# Flag issuer misconfiguration loudly: relying parties validate iss
 	# strictly and the failure mode (a silently Host-header-derived issuer, or
 	# advertised endpoints that don't exist) is confusing to debug from the RP
 	# side.
-	$self->log->warn($_) for issuer_config_warnings( $pt->{ini}->{''}->{ssoIssuer}, $self->mode );
+	my $issuer = $pt->{ini}->{''}->{ssoIssuer};
+	$self->log->warn($_) for issuer_config_warnings( $issuer, $self->mode );
+
+	# In production an unset issuer is not a warning, it is a refusal to start.
+	# Deriving iss from the Host header means an attacker who can set that
+	# header decides what this provider claims to be — the issuer ends up in
+	# every signed ID token and in the discovery document, and a warning in a
+	# log nobody reads is not a control. Development keeps the derivation, so
+	# an ad-hoc instance still works out of the box.
+	if ( $self->mode eq 'production' && ( !defined $issuer || $issuer eq '' ) ) {
+		die "ssoIssuer is not configured. In production the OIDC issuer must be set explicitly: "
+			. "deriving it from the request Host header lets whoever controls that header choose what this "
+			. "provider claims to be, in every ID token it signs. Set ssoIssuer to this provider's public "
+			. "URL (e.g. https://sso.example.com) in the Nisaba config.\n";
+	}
 
 	# Shared server-side store for OIDC authorization codes and access tokens.
 	# These are redeemed by relying-party back ends (server-to-server, no
@@ -245,6 +288,12 @@ sub startup {
 	# Consent form and submission
 	$r->get('/sso/consent')->to('s_s_o#consent_form')->name('sso_consent');
 	$r->post('/sso/consent')->to('s_s_o#consent')->name('sso_consent_post');
+
+	# Review and withdraw the consents remembered durably ("remember this
+	# decision"). Those outlive the browser session and nothing else expires
+	# them by default, so the End-User needs a way to see and undo them.
+	$r->get('/sso/consents')->to('s_s_o#consents')->name('sso_consents');
+	$r->post('/sso/consents/revoke')->to('s_s_o#consent_revoke')->name('sso_consent_revoke');
 
 	# Logout / end-session (OIDC RP-Initiated Logout). GET initiates (and
 	# confirms when the request is not authenticated by a valid id_token_hint);

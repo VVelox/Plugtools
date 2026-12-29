@@ -54,6 +54,7 @@ my $client = FakeEntry->new(
 my $alice = FakeEntry->new(
 	_dn         => 'uid=alice,ou=users,dc=example,dc=com',
 	uid         => 'alice',
+	entryUUID   => 'e7a1c0de-0000-4000-8000-00000000a11c',
 	displayName => 'Alice Wonderland',
 	mail        => 'alice@example.com',
 	objectClass => [ 'posixAccount', 'inetOrgPerson', 'person' ],

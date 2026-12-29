@@ -241,6 +241,7 @@ my $provider_entry = FakeEntry->new(
 my $usr_alice = FakeEntry->new(
 	_dn         => 'uid=alice,ou=users,dc=example,dc=com',
 	uid         => 'alice',
+	entryUUID   => 'e7a1c0de-0000-4000-8000-00000000a11c',
 	displayName => 'Alice Wonderland',
 	givenName   => 'Alice',
 	sn          => 'Wonderland',
@@ -513,7 +514,11 @@ SKIP: {
 	};
 	ok( !$@, 'id_token issued to oauth2c verifies against the published JWKS' )
 		or diag("decode_jwt failed: $@");
-	is( $claims->{sub},   'alice',             'id_token sub is the logged-in user' );
+	is(
+		$claims->{sub},
+		'e7a1c0de-0000-4000-8000-00000000a11c',
+		'id_token sub is the published subject, not the username'
+	);
 	is( $claims->{email}, 'alice@example.com', 'id_token carries the email claim' );
 	is( $claims->{name},  'Alice Wonderland',  'id_token carries the profile name claim' );
 } ## end SKIP:

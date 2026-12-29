@@ -269,10 +269,18 @@ sub _getLDAPGroupEntry {
 # Return the LDAP entry for a posixAccount by uid, or undef.
 # Caller must already hold an active $ldap connection.
 sub _getLDAPUserEntry {
-	my ( $self, $ldap, $user ) = @_;
+	my ( $self, $ldap, $user, $attrs ) = @_;
+
+	# $attrs, when given, is passed straight through as the search's attribute
+	# list. Callers only need it to ask for an operational attribute such as
+	# entryUUID, which a directory does not return unless named: the list then
+	# has to include '*' as well, or the ordinary user attributes disappear
+	# with it. Omitted, the search takes the server default and every caller
+	# that predates this behaves exactly as before.
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{userbase},
 		filter => '(uid=' . escape_filter_value($user) . ')',
+		( ( defined $attrs && ref $attrs eq 'ARRAY' && @{$attrs} ) ? ( attrs => $attrs ) : () ),
 	);
 
 	# A real search failure (server error, missing base, or a filter the
@@ -1170,6 +1178,19 @@ of.
                                  user=>'someUser',
                                  });
 
+=head4 attrs
+
+Optional arrayref of attribute names to fetch. Only needed to ask for an
+operational attribute such as C<entryUUID>, which a directory will not return
+unless it is named. Such a list must include C<'*'> as well, or the ordinary
+user attributes are dropped along with everything else unnamed. Omitted, the
+search takes the server default.
+
+    my $entry=$pt->getUserEntry({
+                                 user  => 'someUser',
+                                 attrs => [ '*', 'entryUUID' ],
+                                 });
+
 =cut
 
 sub getUserEntry {
@@ -1192,7 +1213,7 @@ sub getUserEntry {
 	#connect to the LDAP server
 	my $ldap = $self->connect();
 
-	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user}, $args{attrs} );
 	if ( !defined($entry) ) {
 		# _getLDAPUserEntry sets an error (32) on a genuine search failure; only
 		# fall back to "does not exist" (17) when the miss was clean, so a real

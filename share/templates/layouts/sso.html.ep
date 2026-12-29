@@ -28,6 +28,12 @@
     <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
   </div>
   % }
+  % if (my $ok = flash('success')) {
+  <div class="alert alert-success alert-dismissible fade show" role="alert">
+    <%= $ok %>
+    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+  </div>
+  % }
   % if (my $re = stash('rate_error')) {
   <div class="alert alert-warning" role="alert"><%= $re %></div>
   % }

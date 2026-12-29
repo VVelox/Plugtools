@@ -80,8 +80,9 @@ registration endpoint.
 Creating a client generates its credentials...
 
 - a random `clientId`
-- for confidential clients, a random client secret
-- for RS256 clients, an RSA signing key pair
+- for confidential clients, a random client secret — shown once, and
+  stored as a salted digest, never in the clear
+- the provider's RSA signing key, if this is the first client registered
 
 ...and records the policy the SSO will enforce:
 
@@ -95,21 +96,28 @@ Creating a client generates its credentials...
   client should get refresh tokens
 - **token endpoint auth** — `client_secret_basic`,
   `client_secret_post`, or `none`
-- **ID token signing** — `RS256` (per-client key pair, default) or
-  `HS256` (signed with the client secret; unavailable to public
-  clients)
+- **ID token signing** — `RS256`, signed with the provider's own key.
+  It is the only algorithm offered: `HS256` signed with the client
+  secret, which let the client counterfeit its own ID tokens and kept
+  the secret from being stored hashed
 - **display metadata** for the consent screen — name, homepage, logo,
   policy, and ToS URIs, contacts
 - **behavior** — `defaultMaxAge`, post-logout redirect URIs, and the
   rarer registration attributes from the [oidc schema](schemas.md)
 
-The client page can regenerate the secret and rotate the signing keys;
-on rotation the old public keys (up to two) stay published at the JWKS
-endpoint so already-issued tokens keep verifying through the overlap.
+The client page can regenerate the secret; the provider signing key is
+rotated from the client list, and on rotation the old public keys (up to
+two) stay published at the JWKS endpoint so already-issued tokens keep
+verifying through the overlap.
+
+A secret stored in the clear by an older version is flagged on the client
+page, with a control to convert it in place — the relying party keeps the
+secret it already has.
 
 Client creation refuses combinations the SSO would refuse at runtime —
-a public client asking for HS256, unsupported auth methods, and the
-like — so a client that saves is a client that works.
+unsupported signing algorithms and auth methods, redirect URIs a web
+client may not use, and the like — so a client that saves is a client
+that works.
 
 ## Behind a proxy
 
