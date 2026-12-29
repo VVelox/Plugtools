@@ -139,13 +139,23 @@ SKIP: {
 				'Content-Security-Policy' => qr/frame-ancestors 'none'/,
 				"$class: CSP forbids framing"
 			)
-			->header_like(
-				'Content-Security-Policy' => qr/form-action 'self'/,
-				"$class: CSP pins form submissions to this origin"
-			)
 			->header_like( 'Content-Security-Policy' => qr/base-uri 'none'/, "$class: CSP forbids a base tag" )
 			->header_is( 'X-Content-Type-Options' => 'nosniff',     "$class: no MIME sniffing" )
 			->header_is( 'Referrer-Policy'        => 'same-origin', "$class: referrers stay in the origin" );
+
+		# The SSO forms are answered with a redirect to the relying party, and
+		# Chrome and Safari would block that under form-action 'self'.
+		if ( $class eq 'App::Nisaba::WebSSO' ) {
+			$t->header_unlike(
+				'Content-Security-Policy' => qr/form-action/,
+				"$class: CSP leaves form redirects to relying parties alone"
+			);
+		} else {
+			$t->header_like(
+				'Content-Security-Policy' => qr/form-action 'self'/,
+				"$class: CSP pins form submissions to this origin"
+			);
+		}
 
 		# HSTS only when the request really arrived over TLS: a plain-HTTP
 		# development instance must not pin itself.

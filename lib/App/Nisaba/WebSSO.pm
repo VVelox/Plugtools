@@ -204,6 +204,11 @@ sub startup {
 		# install_common_startup. Falls back to Lax when the cookie is not
 		# Secure, since browsers discard SameSite=None cookies that are not.
 		samesite => 'None',
+
+		# The login, consent and logout forms are answered with a redirect to
+		# the relying party, which form-action 'self' would block in Chrome and
+		# Safari.
+		offsite_redirects => 1,
 	);
 
 	# Flag issuer misconfiguration loudly: relying parties validate iss

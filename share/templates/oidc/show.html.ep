@@ -679,20 +679,4 @@
 </div>
 % }
 
-<!-- ═══ Copy-to-clipboard script ═══ -->
-<script>
-(function () {
-  document.querySelectorAll('.oidc-copy-btn').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      var text = btn.getAttribute('data-copy');
-      if (navigator.clipboard) {
-        navigator.clipboard.writeText(text).then(function () {
-          var orig = btn.innerHTML;
-          btn.innerHTML = '&#10003;';
-          setTimeout(function () { btn.innerHTML = orig; }, 1200);
-        });
-      }
-    });
-  });
-})();
-</script>
+<script src="/js/show-pages.js"></script>

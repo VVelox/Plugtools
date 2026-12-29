@@ -167,6 +167,8 @@ sub client_secret_is_hashed {
         $app,
         app_description   => 'App::Nisaba::Web (admin portal)',
         csrf_exempt_paths => ['/token'],    # optional
+        samesite          => 'None',        # optional, default Lax
+        offsite_redirects => 1,             # optional, see install_security_headers
     );
 
 The startup steps shared by all three Nisaba web apps: share-dir template and
@@ -267,7 +269,7 @@ sub install_common_startup {
 	App::Nisaba::WebCSRF::install_token_check( $app, @csrf_opts );
 
 	# Response headers that constrain what a browser will do with our pages.
-	install_security_headers($app);
+	install_security_headers( $app, offsite_redirects => $opts{offsite_redirects} );
 
 	# Brute-force rate limiting for the auth endpoints.
 	install_rate_limiter($app);
@@ -557,6 +559,7 @@ sub handle_passkey_login_finish {
 =head2 install_security_headers
 
     App::Nisaba::WebUtil::install_security_headers($app);
+    App::Nisaba::WebUtil::install_security_headers( $app, offsite_redirects => 1 );
 
 Adds the response headers that tell a browser what it may do with our pages,
 on every response from the given app:
@@ -569,7 +572,11 @@ its "Allow" button can be clickjacked, and durably so, since the same click
 can tick "remember this decision".
 
 =item * C<form-action 'self'> and C<base-uri 'none'> :: an injected form or
-C<< <base> >> tag cannot redirect a submission somewhere else.
+C<< <base> >> tag cannot redirect a submission somewhere else. C<form-action>
+is left out when C<offsite_redirects> is true. Chrome and Safari apply it to
+the redirect that answers a form as well as to the form itself, which would
+block the SSO app from returning the user to a relying party after login,
+consent or logout.
 
 =item * C<X-Content-Type-Options: nosniff> :: no MIME sniffing.
 
@@ -583,26 +590,27 @@ over HTTPS, so a plain-HTTP development instance does not pin itself.
 
 =back
 
-The script and style policies allow C<'unsafe-inline'>: the templates carry
-inline C<< <script> >> blocks, inline styles and a few C<onclick> handlers, so
-a stricter policy would silently break the UI rather than protect it. The
-directives that do the work here are the framing, form-action and base-uri
-ones, which hold regardless.
+Scripts load only from this origin, so an injected C<< <script> >> block or
+C<onclick> attribute does not run. That goes for the templates as well: page
+scripts belong in F<share/public/js>, with any values they need passed in
+C<data-*> attributes. Mojolicious' development error page has inline scripts of
+its own, so parts of it do not work. Styles still allow C<'unsafe-inline'>, as
+the templates use both C<< <style> >> blocks and C<style> attributes.
 
 =cut
 
 sub install_security_headers {
-	my ($app) = @_;
+	my ( $app, %opts ) = @_;
 
 	my $csp = join '; ',
 		q{default-src 'self'},
-		q{script-src 'self' 'unsafe-inline'},
+		q{script-src 'self'},
 		q{style-src 'self' 'unsafe-inline'},
 		# Client logo URIs are arbitrary https images, and the TOTP enrolment QR
 		# code is a data: URI.
 		q{img-src 'self' data: https:},
 		q{connect-src 'self'},
-		q{form-action 'self'},
+		( $opts{offsite_redirects} ? () : q{form-action 'self'} ),
 		q{frame-ancestors 'none'},
 		q{base-uri 'none'},
 		q{object-src 'none'};

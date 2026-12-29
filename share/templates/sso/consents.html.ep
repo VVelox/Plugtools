@@ -46,7 +46,7 @@
             % }
           </div>
           <form method="post" action="<%= url_for('sso_consent_revoke') %>"
-                onsubmit="return confirm('Withdraw access for this application?')">
+                data-confirm="Withdraw access for this application?">
             <%= csrf_field %>
             <input type="hidden" name="client_id" value="<%= $consent->{client_id} %>">
             <button type="submit" class="btn btn-sm btn-outline-danger">Withdraw</button>

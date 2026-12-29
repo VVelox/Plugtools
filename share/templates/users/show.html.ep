@@ -166,12 +166,12 @@
                 % for my $val (sort @vals) {
                 <div class="d-flex justify-content-between align-items-center mb-1">
                   <span class="text-break"><%= $val %></span>
-                  <form method="post" action="/users/<%= $username %>" class="d-inline ms-2 flex-shrink-0">
+                  <form method="post" action="/users/<%= $username %>" class="d-inline ms-2 flex-shrink-0"
+                        data-confirm="Remove this value?">
                     <%= csrf_field %>
                     <input type="hidden" name="action" value="<%= $attr %>_remove">
                     <input type="hidden" name="<%= $attr %>" value="<%= $val %>">
-                    <button class="btn btn-outline-danger btn-sm py-0" title="Remove"
-                            onclick="return confirm('Remove this value?')">&#10005;</button>
+                    <button class="btn btn-outline-danger btn-sm py-0" title="Remove">&#10005;</button>
                   </form>
                 </div>
                 % }
@@ -611,34 +611,6 @@
         <button type="submit" class="btn btn-warning">Set Password</button>
       </div>
     </form>
-    <script>
-    (function () {
-      var form    = document.querySelector('#modal-password form');
-      var pwNew   = document.getElementById('pw-new');
-      var pwConf  = document.getElementById('pw-confirm');
-
-      function validate() {
-        if (pwNew.value !== pwConf.value) {
-          pwConf.setCustomValidity('Passwords do not match.');
-          pwConf.classList.add('is-invalid');
-        } else {
-          pwConf.setCustomValidity('');
-          pwConf.classList.remove('is-invalid');
-        }
-      }
-
-      pwNew.addEventListener('input', validate);
-      pwConf.addEventListener('input', validate);
-
-      /* Clear fields and validation state each time the modal opens */
-      document.getElementById('modal-password').addEventListener('show.bs.modal', function () {
-        pwNew.value  = '';
-        pwConf.value = '';
-        pwConf.setCustomValidity('');
-        pwConf.classList.remove('is-invalid');
-      });
-    }());
-    </script>
   </div></div>
 </div>
 
@@ -1174,10 +1146,9 @@
           <tbody>
             % for my $g (@{$nonmember_groups}) {
             % my $gname = $g->get_value('cn');
-            <tr style="cursor:pointer" onclick="var cb=this.querySelector('input[type=checkbox]');cb.checked=!cb.checked">
+            <tr style="cursor:pointer">
               <td class="ps-3">
-                <input type="checkbox" name="group" value="<%= $gname %>"
-                       onclick="event.stopPropagation()">
+                <input type="checkbox" name="group" value="<%= $gname %>">
               </td>
               <td><%= $gname %></td>
               <td class="text-muted"><small><%= $g->get_value('gidNumber') %></small></td>
@@ -1193,13 +1164,6 @@
     </form>
   </div></div>
 </div>
-<script>
-document.getElementById('group-add-all').addEventListener('change', function() {
-  document.querySelectorAll('#group-add-table input[name=group]').forEach(function(cb) {
-    cb.checked = document.getElementById('group-add-all').checked;
-  });
-});
-</script>
 % }
 
 <!-- ===== LDAP entry viewer ===== -->
@@ -1228,3 +1192,5 @@ document.getElementById('group-add-all').addEventListener('change', function() {
     </div>
   </div></div>
 </div>
+
+<script src="/js/show-pages.js"></script>

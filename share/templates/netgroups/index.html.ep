@@ -57,41 +57,4 @@
   th.sort-desc .sort-icon::after { content: ' \2193'; opacity: 1; }
 </style>
 
-<script>
-(function () {
-  var table   = document.getElementById('netgroups-table');
-  var tbody   = table.querySelector('tbody');
-  var headers = table.querySelectorAll('th.sortable');
-  var sortCol = 0, sortAsc = true;
-
-  function cellValue(row, col, type) {
-    var cell = row.cells[col];
-    if (cell.dataset.sort !== undefined) return cell.dataset.sort;
-    return cell.textContent.trim();
-  }
-
-  function sortTable(col, type, asc) {
-    var rows = Array.from(tbody.querySelectorAll('tr'));
-    rows.sort(function (a, b) {
-      var av = cellValue(a, col, type);
-      var bv = cellValue(b, col, type);
-      var cmp = (type === 'number')
-        ? (parseFloat(av) || 0) - (parseFloat(bv) || 0)
-        : av.localeCompare(bv);
-      return asc ? cmp : -cmp;
-    });
-    rows.forEach(function (r) { tbody.appendChild(r); });
-  }
-
-  headers.forEach(function (th) {
-    th.addEventListener('click', function () {
-      var col  = parseInt(th.dataset.col);
-      var type = th.dataset.type;
-      if (sortCol === col) { sortAsc = !sortAsc; } else { sortCol = col; sortAsc = true; }
-      headers.forEach(function (h) { h.classList.remove('sort-asc', 'sort-desc'); });
-      th.classList.add(sortAsc ? 'sort-asc' : 'sort-desc');
-      sortTable(col, type, sortAsc);
-    });
-  });
-})();
-</script>
+<script src="/js/table-sort.js"></script>

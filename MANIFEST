@@ -48,6 +48,11 @@ schemas/totp-schema.ldif
 schemas/totp.schema
 share/public/bootstrap/css/bootstrap.min.css
 share/public/bootstrap/js/bootstrap.bundle.min.js
+share/public/js/confirm.js
+share/public/js/passkey.js
+share/public/js/show-pages.js
+share/public/js/table-sort.js
+share/public/js/tooltips.js
 share/templates/admin/login.html.ep
 share/templates/admin/totp_challenge.html.ep
 share/templates/groups/add.html.ep
@@ -109,6 +114,7 @@ t/slapd-ldap-injection.t
 t/slapd-nisaba.t
 t/slapd-user-extensions.t
 t/web-admin-malformed.t
+t/web-csp.t
 t/web-csrf.t
 t/web-groups.t
 t/web-hardening.t
