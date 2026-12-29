@@ -324,6 +324,21 @@ is( $err, '', 'frank removed' );
 ( $ret, $err ) = pt_try( sub { $pt->isLDAPgroup('shared') } );
 ok( !$ret, 'group removed along with the last user' );
 
+# ── removing a user whose primary group is already gone ─────────────────────
+
+( $ret, $err ) = pt_try( sub { $pt->addUser( { user => 'grace' } ) } );
+is( $err, '', 'grace added' );
+( $ret, $err ) = pt_try( sub { $pt->groupAddUser( { group => 'autogid', user => 'grace' } ) } );
+is( $err, '', 'and added to another group' );
+( $ret, $err ) = pt_try( sub { $pt->deleteGroup('grace') } );
+is( $err, '', 'primary group of grace removed' );
+( $ret, $err ) = pt_try( sub { $pt->deleteUser( { user => 'grace' } ) } );
+is( $err, '', 'user with no primary group in LDAP can be removed' );
+ok( !$pt->isLDAPuser('grace'), 'and is gone' );
+( $groups, $err ) = pt_try( sub { $pt->getGroups } );
+($ag) = grep { $_->get_value('cn') eq 'autogid' } @{ $groups // [] };
+ok( !( grep { $_ eq 'grace' } $ag->get_value('memberUid') ), 'and removed from the other group' );
+
 # ── deleteGroup ─────────────────────────────────────────────────────────────
 
 ( $ret, $err ) = pt_try( sub { $pt->deleteGroup('autogid') } );

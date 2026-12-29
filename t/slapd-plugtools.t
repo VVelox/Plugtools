@@ -159,6 +159,14 @@ is( $err, '', 'deleteNetgroup works against slapd' );
 }
 ok( $pt->isLDAPuser('alice') && $pt->isLDAPgroup('devs'), 'and neither the user or group was removed' );
 
+# Likewise for not being able to look for the primary group.
+{
+	local $pt->{ini}{''}{groupbase} = 'ou=nosuchbase,dc=example,dc=com';
+	( $ret, $err ) = pt_try( sub { $pt->deleteUser( { user => 'alice' } ) } );
+	is( $pt->error, 27, 'deleteUser fails if it can not look for the primary group' );
+}
+ok( $pt->isLDAPuser('alice'), 'and the user was not removed' );
+
 ( $ret, $err ) = pt_try( sub { $pt->deleteUser( { user => 'alice' } ) } );
 is( $err, '', 'deleteUser works against slapd' );
 

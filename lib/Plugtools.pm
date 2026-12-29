@@ -979,7 +979,6 @@ sub deleteUser {
 	);
 	my $gname_entry = $gname_mesg->pop_entry;
 	my $gname       = defined($gname_entry) ? $gname_entry->get_value('cn') : undef;
-	my $removeGroup = defined($gname)       ? 1                             : 0;
 
 	#we check this here as checking it after wards after deleting the user does not work
 	my $onlyMember;
@@ -987,14 +986,24 @@ sub deleteUser {
 		$args{removeGroup} = $self->{ini}->{''}->{removeGroup};
 	}
 	if ( $args{removeGroup} ) {
-		#check if it the only member of that group
-		$onlyMember = $self->onlyMember(
-			{
-				user  => $args{user},
-				group => $gname,
-			}
-		);
-	}
+		if ( $gname_mesg->code ) {
+			$self->{error} = 27;
+			$self->{errorString}
+				= 'Searching for the primary group of "' . $args{user} . '" failed: ' . $gname_mesg->error;
+			$self->warn;
+			return undef;
+		}
+
+		#check if it the only member of that group, if the group exists in LDAP
+		if ( defined($gname) ) {
+			$onlyMember = $self->onlyMember(
+				{
+					user  => $args{user},
+					group => $gname,
+				}
+			);
+		}
+	} ## end if ( $args{removeGroup} )
 
 	#call a plugin if needed
 	if ( defined( $self->{ini}->{''}->{pluginDeleteUser} ) ) {

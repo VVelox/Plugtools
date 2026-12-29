@@ -21,6 +21,7 @@ Revision history for Plugtools
 		-Fix groupGIDchange not erroring if updating a user fails.
 		-Fix removing a user removing the primary group when it is still the
 			primary group of other users.
+		-Fix not being able to remove a user whose primary group is not in LDAP.
 		-Fix 'plgmod' exiting 25 instead of 253 when no action is given.
 		-Fix 'plupass' setting the password when the two do not match. It
 			now exits 253.
