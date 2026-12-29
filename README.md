@@ -73,7 +73,7 @@ make install
 
 ```shell
 pkg install p5-perl-ldap p5-Term-ReadKey p5-Error-Helper p5-File-BaseDir \
-    p5-String-ShellQuote p5-App-cpanminus
+    p5-String-ShellQuote p5-IO-Socket-SSL p5-App-cpanminus
 cpanm Plugtools
 ```
 
@@ -81,7 +81,7 @@ cpanm Plugtools
 
 ```shell
 apt-get install libnet-ldap-perl libterm-readkey-perl libfile-basedir-perl \
-    libstring-shellquote-perl cpanminus
+    libstring-shellquote-perl libio-socket-ssl-perl cpanminus
 cpanm Plugtools
 ```
 

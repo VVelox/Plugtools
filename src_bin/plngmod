@@ -55,6 +55,11 @@ if ( !defined( $opts{a} ) ) {
 	exit 253;
 }
 
+if ( !grep { $_ eq $opts{a} } qw(delete description member_add member_remove triple_add triple_remove) ) {
+	warn( 'plngmod:249: Unknown action, "' . $opts{a} . '"' );
+	exit 249;
+}
+
 # All Plugtools errors are fatal and need to be caught to be able to exit using the error code.
 my $pt = eval { Plugtools->new };
 if ( !defined($pt) ) {
@@ -244,6 +249,10 @@ No triple specified for triple_add or triple_remove (-t missing).
 =head2 250
 
 No member specified for member_add or member_remove (-m missing).
+
+=head2 249
+
+Unknown action specified.
 
 =head1 ACKNOWLEDGEMENTS
 

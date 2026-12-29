@@ -4,9 +4,12 @@ use warnings;
 use strict;
 use Config::IniHash;
 use File::BaseDir qw/xdg_config_home/;
+use File::Find    qw(finddepth);
 use Net::LDAP;
-use Net::LDAP::Util qw(escape_filter_value);
+use Net::LDAP::Util qw(escape_filter_value escape_dn_value);
 use Net::LDAP::Entry;
+use Net::LDAP::Constant qw(LDAP_CONTROL_PAGED LDAP_OBJECT_CLASS_VIOLATION);
+use Net::LDAP::Control::Paged;
 use String::ShellQuote;
 use Net::LDAP::Extension::SetPassword;
 use base 'Error::Helper';
@@ -144,6 +147,7 @@ sub new {
 				62 => 'noHomePostalAddress',
 				63 => 'noDisplayName',
 				64 => 'alreadyInetOrgPerson',
+				65 => 'UIDexists',
 				66 => 'netgroupbaseNotConfigured',
 				67 => 'noNetgroupName',
 				68 => 'noTripleSpecified',
@@ -178,13 +182,20 @@ sub _firstFreeUID {
 	my ( $self, $ldap, $min ) = @_;
 
 	# Collect every uidNumber already present in LDAP
-	my $mesg = $ldap->search(
+	my ( $entries, $search_error ) = $self->_pagedSearch(
+		$ldap,
 		base   => $self->{ini}->{''}->{userbase},
 		filter => '(objectClass=posixAccount)',
 		attrs  => ['uidNumber'],
 	);
+	if ( !defined($entries) ) {
+		$self->{error}       = 37;
+		$self->{errorString} = 'Searching for the UIDs in use failed: ' . $search_error;
+		$self->warn;
+		return undef;
+	}
 	my %used;
-	while ( my $e = $mesg->shift_entry ) {
+	for my $e ( @{$entries} ) {
 		my $un = $e->get_value('uidNumber');
 		$used{$un} = 1 if defined $un;
 	}
@@ -205,13 +216,20 @@ sub _firstFreeGID {
 	my ( $self, $ldap, $min ) = @_;
 
 	# Collect every gidNumber already present in LDAP
-	my $mesg = $ldap->search(
+	my ( $entries, $search_error ) = $self->_pagedSearch(
+		$ldap,
 		base   => $self->{ini}->{''}->{groupbase},
 		filter => '(objectClass=posixGroup)',
 		attrs  => ['gidNumber'],
 	);
+	if ( !defined($entries) ) {
+		$self->{error}       = 27;
+		$self->{errorString} = 'Searching for the GIDs in use failed: ' . $search_error;
+		$self->warn;
+		return undef;
+	}
 	my %used;
-	while ( my $e = $mesg->shift_entry ) {
+	for my $e ( @{$entries} ) {
 		my $gn = $e->get_value('gidNumber');
 		$used{$gn} = 1 if defined $gn;
 	}
@@ -228,7 +246,150 @@ sub _firstFreeGID {
 	return undef;
 } ## end sub _firstFreeGID
 
-# Return the LDAP entry for a posixGroup by name (cn), or undef.
+# Runs a search using paged results, for searches that may match a lot of entries.
+# LDAP servers limit how many entries a single search may return and many allow for
+# more than that when paged. Servers that don't support paging just return it all at
+# once. Does not set any errors, so the caller can use the code that fits it.
+#
+# args...
+#
+# - $ldap :: A bound Net::LDAP object, as returned by connect.
+#
+# - %search :: The args for the search method of Net::LDAP, such as base, filter,
+#       and attrs.
+#
+# Returns a list of two items, with one of them always being undef.
+#
+# - $entries :: A array ref of the found Net::LDAP::Entry objects, which is empty if
+#       nothing matched. Undef if the search failed.
+#
+# - $search_error :: A string describing why the search failed. Undef if it did not.
+#
+#     my ( $entries, $search_error ) = $self->_pagedSearch(
+#         $ldap,
+#         base   => $self->{ini}->{''}->{userbase},
+#         filter => '(objectClass=posixAccount)',
+#     );
+sub _pagedSearch {
+	my ( $self, $ldap, %search ) = @_;
+
+	my $page = Net::LDAP::Control::Paged->new( size => 100 );
+	my @entries;
+	while (1) {
+		my $mesg = $ldap->search( %search, control => [$page] );
+		if ( $mesg->code ) {
+			return ( undef, $mesg->error );
+		}
+		push( @entries, $mesg->entries );
+
+		#the server returns a cookie for getting the next page, which is empty for the last one
+		my ($page_info) = $mesg->control(LDAP_CONTROL_PAGED);
+		my $cookie = defined($page_info) ? $page_info->cookie : undef;
+		if ( !defined($cookie) || $cookie eq '' ) {
+			return ( \@entries, undef );
+		}
+		$page->cookie($cookie);
+	} ## end while (1)
+} ## end sub _pagedSearch
+
+# Checks that a UID is not in use by some other user. Checks LDAP and, if NSScheck is
+# true, NSS. If it is in use, it errors with 65, UIDexists. If the LDAP search fails,
+# it errors with 37, fetchUsersFailed.
+#
+# args...
+#
+# - $ldap :: A bound Net::LDAP object, as returned by connect.
+#
+# - $uid :: The numeric UID to check.
+#
+# - $user :: The name of the user it is for. This user already having it is fine.
+#
+# Returns 1 if it is free and undef if it is not or the search failed.
+#
+#     $self->_checkUIDfree( $ldap, 1001, 'someUser' ) or return undef;
+sub _checkUIDfree {
+	my ( $self, $ldap, $uid, $user ) = @_;
+
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{userbase},
+		filter => '(uidNumber=' . escape_filter_value($uid) . ')',
+		attrs  => ['uid'],
+	);
+	if ( $mesg->code ) {
+		$self->{error}       = 37;
+		$self->{errorString} = 'Searching for the UID "' . $uid . '" failed: ' . $mesg->error;
+		$self->warn;
+		return undef;
+	}
+
+	my ($nss_name) = $self->_nssUserByUID($uid);
+	my $used_by_other = defined($nss_name) && $nss_name ne $user;
+	for my $entry ( $mesg->entries ) {
+		if ( !grep { lc($_) eq lc($user) } $entry->get_value('uid') ) {
+			$used_by_other = 1;
+		}
+	}
+
+	if ($used_by_other) {
+		$self->{error}       = 65;
+		$self->{errorString} = 'The UID "' . $uid . '" already exists.';
+		$self->warn;
+		return undef;
+	}
+
+	return 1;
+} ## end sub _checkUIDfree
+
+# Checks that a GID is not in use by some other group. Checks LDAP and, if NSScheck is
+# true, NSS. If it is in use, it errors with 20, GIDexists. If the LDAP search fails,
+# it errors with 27, fetchGroupsFailed.
+#
+# args...
+#
+# - $ldap :: A bound Net::LDAP object, as returned by connect.
+#
+# - $gid :: The numeric GID to check.
+#
+# - $group :: The name of the group it is for. This group already having it is fine.
+#
+# Returns 1 if it is free and undef if it is not or the search failed.
+#
+#     $self->_checkGIDfree( $ldap, 1001, 'someGroup' ) or return undef;
+sub _checkGIDfree {
+	my ( $self, $ldap, $gid, $group ) = @_;
+
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{groupbase},
+		filter => '(gidNumber=' . escape_filter_value($gid) . ')',
+		attrs  => ['cn'],
+	);
+	if ( $mesg->code ) {
+		$self->{error}       = 27;
+		$self->{errorString} = 'Searching for the GID "' . $gid . '" failed: ' . $mesg->error;
+		$self->warn;
+		return undef;
+	}
+
+	my ($nss_name) = $self->_nssGroupByGID($gid);
+	my $used_by_other = defined($nss_name) && $nss_name ne $group;
+	for my $entry ( $mesg->entries ) {
+		if ( !grep { lc($_) eq lc($group) } $entry->get_value('cn') ) {
+			$used_by_other = 1;
+		}
+	}
+
+	if ($used_by_other) {
+		$self->{error}       = 20;
+		$self->{errorString} = 'The GID "' . $gid . '" already exists.';
+		$self->warn;
+		return undef;
+	}
+
+	return 1;
+} ## end sub _checkGIDfree
+
+# Return the LDAP entry for a posixGroup by name (cn), or undef if there is none.
+# If the search fails, it errors with 27 so that is not mistaken for there being none.
 # Caller must already hold an active $ldap connection.
 sub _getLDAPGroupEntry {
 	my ( $self, $ldap, $group ) = @_;
@@ -236,11 +397,17 @@ sub _getLDAPGroupEntry {
 		base   => $self->{ini}->{''}->{groupbase},
 		filter => '(&(objectClass=posixGroup)(cn=' . escape_filter_value($group) . '))',
 	);
-	return undef if $mesg->{errorMessage} ne '';
+	if ( $mesg->code ) {
+		$self->{error}       = 27;
+		$self->{errorString} = 'Searching for the group "' . $group . '" failed: ' . $mesg->error;
+		$self->warn;
+		return undef;
+	}
 	return $mesg->pop_entry;
-}
+} ## end sub _getLDAPGroupEntry
 
-# Return the LDAP entry for a posixAccount by uid, or undef.
+# Return the LDAP entry for a posixAccount by uid, or undef if there is none.
+# If the search fails, it errors with 32 so that is not mistaken for there being none.
 # Caller must already hold an active $ldap connection.
 sub _getLDAPUserEntry {
 	my ( $self, $ldap, $user, $attrs ) = @_;
@@ -266,6 +433,7 @@ sub _getLDAPUserEntry {
 	if ( $mesg->code ) {
 		$self->{error}       = 32;
 		$self->{errorString} = 'Searching for the user "' . $user . '" failed: ' . $mesg->error;
+		$self->warn;
 		return undef;
 	}
 	return $mesg->pop_entry;
@@ -381,30 +549,19 @@ sub addGroup {
 		return undef;
 	}
 
-	# Check for GID collision: NSS (if NSScheck) and LDAP
-	my ($nss_gbyid) = $self->_nssGroupByGID( $args{gid} );
-	my $gid_ldap = $ldap->search(
-		base   => $self->{ini}->{''}->{groupbase},
-		filter => '(gidNumber=' . escape_filter_value( $args{gid} ) . ')',
-	);
-	if ( defined($nss_gbyid) || $gid_ldap->count > 0 ) {
-		$self->{error}       = 20;
-		$self->{errorString} = 'The GID "' . $args{gid} . '" already exists.';
-		$self->warn;
-		return undef;
-	}
+	$self->_checkGIDfree( $ldap, $args{gid}, $args{group} ) or return undef;
 
-	# builds the posixGroup entry; primary selects the RDN attribute (cn or gid)
+	# builds the posixGroup entry; primary selects the RDN attribute (cn or gidNumber)
 	my $groupPrimary = $self->{ini}->{''}->{groupPrimary};
 	$groupPrimary = 'cn' if ( !defined($groupPrimary) );
 	my $group_rdn;
 	if ( $groupPrimary eq 'cn' ) {
-		$group_rdn = 'cn=' . $args{group};
-	} elsif ( $groupPrimary eq 'gid' ) {
-		$group_rdn = 'gid=' . $args{gid};
+		$group_rdn = 'cn=' . escape_dn_value( $args{group} );
+	} elsif ( $groupPrimary eq 'gidNumber' ) {
+		$group_rdn = 'gidNumber=' . $args{gid};
 	} else {
 		$self->{error}       = 12;
-		$self->{errorString} = 'groupPrimary, "' . $groupPrimary . '", is not a valid value (cn or gid)';
+		$self->{errorString} = 'groupPrimary, "' . $groupPrimary . '", is not a valid value (cn or gidNumber)';
 		$self->warn;
 		return undef;
 	}
@@ -436,9 +593,9 @@ sub addGroup {
 
 	#add it
 	my $mesg = $entry->update($ldap);
-	if ( $mesg->{errorMessage} ne '' ) {
+	if ( $mesg->code ) {
 		$self->{error}       = 19;
-		$self->{errorString} = '$entry->update($ldap) failed. $mesg->{errorMessage}="' . $mesg->{errorMessage} . '"';
+		$self->{errorString} = '$entry->update($ldap) failed. $mesg->error="' . $mesg->error . '"';
 		$self->warn;
 		return undef;
 	}
@@ -561,10 +718,6 @@ sub addUser {
 		return undef;
 	}
 
-	# The collision check is advisory; clear any search error it recorded so it
-	# does not leak into the add below.
-	$self->errorblank;
-
 	#make sure we have gecos
 	if ( !defined( $args{gecos} ) ) {
 		$args{gecos} = $args{user};
@@ -600,6 +753,8 @@ sub addUser {
 		$self->warn;
 		return undef;
 	}
+
+	$self->_checkUIDfree( $ldap, $args{uid}, $args{user} ) or return undef;
 
 	# Create the primary group if it does not exist in LDAP (or NSS when NSScheck is on)
 	my $group_entry = $self->_getLDAPGroupEntry( $ldap, $args{group} );
@@ -638,11 +793,11 @@ sub addUser {
 	$userPrimary = 'uid' if ( !defined($userPrimary) );
 	my $user_rdn;
 	if ( $userPrimary eq 'uid' ) {
-		$user_rdn = 'uid=' . $args{user};
+		$user_rdn = 'uid=' . escape_dn_value( $args{user} );
 	} elsif ( $userPrimary eq 'uidNumber' ) {
 		$user_rdn = 'uidNumber=' . $args{uid};
 	} elsif ( $userPrimary eq 'cn' ) {
-		$user_rdn = 'cn=' . $cn;
+		$user_rdn = 'cn=' . escape_dn_value($cn);
 	} else {
 		$self->{error}       = 12;
 		$self->{errorString} = 'userPrimary, "' . $userPrimary . '", is not a valid value (uid, cn, or uidNumber)';
@@ -678,9 +833,9 @@ sub addUser {
 
 	#add it
 	my $mesg = $entry->update($ldap);
-	if ( $mesg->{errorMessage} ne '' ) {
+	if ( $mesg->code ) {
 		$self->{error}       = 19;
-		$self->{errorString} = '$entry->update($ldap) failed. $mesg->{errorMessage}="' . $mesg->{errorMessage} . '"';
+		$self->{errorString} = '$entry->update($ldap) failed. $mesg->error="' . $mesg->error . '"';
 		$self->warn;
 		return undef;
 	}
@@ -708,14 +863,29 @@ sub addUser {
 	}
 	if ( $args{createHome} ) {
 		if ( !-e $args{home} ) {
-			#copy it
-			system( 'cp -r ' . shell_quote( $args{skel} ) . ' ' . shell_quote( $args{home} ) );
-			if ( $? ne '0' ) {
-				$self->{error}       = 22;
-				$self->{errorString} = 'Copying home from "' . $args{skel} . '" to "' . $args{home} . '" failed';
-				$self->warn;
-				return undef;
-			}
+			if ( $args{skel} eq '' ) {
+				#there is no skeleton, so create a blank one
+				if ( !mkdir( $args{home} ) ) {
+					$self->{error}       = 21;
+					$self->{errorString} = 'Creating "' . $args{home} . '" failed: ' . $!;
+					$self->warn;
+					return undef;
+				}
+			} else {
+				#copy it
+				system( 'cp -r ' . shell_quote( $args{skel} ) . ' ' . shell_quote( $args{home} ) );
+				if ( $? ne '0' ) {
+					$self->{error}       = 22;
+					$self->{errorString} = 'Copying home from "' . $args{skel} . '" to "' . $args{home} . '" failed';
+					$self->warn;
+					return undef;
+				}
+
+				#FreeBSD skeletons use names such as dot.profile for .profile and pw renames them when copying
+				if ( $^O eq 'freebsd' ) {
+					finddepth( sub { rename( $_, $1 ) if $_ =~ /^dot(\..+)\z/; }, $args{home} );
+				}
+			} ## end else [ if ( $args{skel} eq '' ) ]
 
 			#chown it if needed
 			if ( $args{chownHome} ) {
@@ -724,8 +894,9 @@ sub addUser {
 						. shell_quote( $args{group} ) . ' '
 						. shell_quote( $args{home} ) );
 				if ( $? ne '0' ) {
-					$self->{error}       = 23;
-					$self->{errorString} = 'Chowning "' . $args{home} . '" to "' . $args{chmodValue} . '" failed';
+					$self->{error} = 23;
+					$self->{errorString}
+						= 'Chowning "' . $args{home} . '" to "' . $args{user} . ':' . $args{group} . '" failed';
 					$self->warn;
 					return undef;
 				}
@@ -794,8 +965,43 @@ sub connect {
 	} ## end if ( $cached && ( $self->{ldapConnectionPid...}))
 	delete $self->{ldapConnection};
 
+	my $ldap = $self->_openLDAPconnection or return undef;
+
+	#bind
+	my $mesg = $ldap->bind( $self->{ini}->{''}->{bind}, password => $self->{ini}->{''}->{pass}, );
+	if ( $mesg->code ) {
+		$self->{error}       = 13;
+		$self->{errorString} = 'Binding to the LDAP server failed. $mesg->error="' . $mesg->error . '"';
+		$self->warn;
+		return undef;
+	}
+
+	$self->{ldapConnection}         = $ldap;
+	$self->{ldapConnectionPid}      = $$;
+	$self->{ldapConnectionLastUsed} = time();
+
+	return $ldap;
+} ## end sub connect
+
+# Opens a new connection to the configured LDAP server and starts TLS on it if starttls
+# is true. It is not bound, so it is usable for binding as something other than the
+# configured bind DN, such as for checking the password of a user. Not cached.
+#
+# args...
+#
+# - %options :: Additional options for the new method of Net::LDAP. Optional and only for
+#       use by subclasses.
+#
+# Returns a unbound Net::LDAP object. Upon failure it errors with 11, ldapConnectFailed,
+# or 13, ldapBindFailed, if it was start_tls that failed, and returns undef.
+#
+#     my $ldap = $self->_openLDAPconnection or return undef;
+#     my $mesg = $ldap->bind( $user_dn, password => $password );
+sub _openLDAPconnection {
+	my ( $self, %options ) = @_;
+
 	#try to connect
-	my $ldap = Net::LDAP->new( $self->{ini}->{''}->{server}, port => $self->{ini}->{''}->{port} );
+	my $ldap = Net::LDAP->new( $self->{ini}->{''}->{server}, port => $self->{ini}->{''}->{port}, %options );
 
 	#check if it connected or not
 	if ( !$ldap ) {
@@ -809,35 +1015,21 @@ sub connect {
 	my $mesg;
 	if ( $self->{ini}->{''}->{starttls} ) {
 		$mesg = $ldap->start_tls(
-			verify     => $self->{ini}->{''}->{TLSverify},
-			sslversion => $self->{ini}->{''}->{SSLversion},
-			ciphers    => $self->{ini}->{''}->{SSLciphers},
+			verify  => $self->{ini}->{''}->{TLSverify},
+			ciphers => $self->{ini}->{''}->{SSLciphers},
+			( $self->{ini}->{''}->{SSLversion} ne '' ? ( sslversion => $self->{ini}->{''}->{SSLversion} ) : () ),
 		);
 
-		if ( $mesg->{errorMessage} ne '' ) {
+		if ( $mesg->code ) {
 			$self->{error}       = 13;
-			$self->{errorString} = '$ldap->start_tls failed. $mesg->{errorMessage}="' . $mesg->{errorMessage} . '"';
+			$self->{errorString} = '$ldap->start_tls failed. $mesg->error="' . $mesg->error . '"';
 			$self->warn;
 			return undef;
 		}
 	} ## end if ( $self->{ini}->{''}->{starttls} )
 
-	#bind
-	$mesg = $ldap->bind( $self->{ini}->{''}->{bind}, password => $self->{ini}->{''}->{pass}, );
-	if ( $mesg->{errorMessage} ne '' ) {
-		$self->{error} = 13;
-		$self->{errorString}
-			= 'Binding to the LDAP server failed. $mesg->{errorMessage}="' . $mesg->{errorMessage} . '"';
-		$self->warn;
-		return undef;
-	}
-
-	$self->{ldapConnection}         = $ldap;
-	$self->{ldapConnectionPid}      = $$;
-	$self->{ldapConnectionLastUsed} = time();
-
 	return $ldap;
-} ## end sub connect
+} ## end sub _openLDAPconnection
 
 =head2 deleteGroup
 
@@ -866,7 +1058,7 @@ sub deleteGroup {
 
 	my $entry = $self->_getLDAPGroupEntry( $ldap, $group );
 	if ( !defined($entry) ) {
-		$self->{error}       = 10;
+		$self->{error}       = 14;
 		$self->{errorString} = 'The group "' . $group . '" does not exist';
 		$self->warn;
 		return undef;
@@ -890,10 +1082,9 @@ sub deleteGroup {
 	#delete the entry
 	$entry->delete();
 	my $mesg = $entry->update($ldap);
-	if ( $mesg->{errorMessage} ne '' ) {
-		$self->{error} = 13;
-		$self->{errorString}
-			= 'Deleting entry "' . $entry->dn . '" failed. $mesg->{errorMessage}="' . $mesg->{errorMessage} . '"';
+	if ( $mesg->code ) {
+		$self->{error}       = 16;
+		$self->{errorString} = 'Deleting entry "' . $entry->dn . '" failed. $mesg->error="' . $mesg->error . '"';
 		$self->warn;
 		return undef;
 	}
@@ -1021,10 +1212,9 @@ sub deleteUser {
 	#delete the entry
 	$entry->delete();
 	my $mesg = $entry->update($ldap);
-	if ( $mesg->{errorMessage} ne '' ) {
-		$self->{error} = 13;
-		$self->{errorString}
-			= 'Deleting entry "' . $entry->dn . '" failed. $mesg->{errorMessage}="' . $mesg->{errorMessage} . '"';
+	if ( $mesg->code ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Deleting entry "' . $entry->dn . '" failed. $mesg->error="' . $mesg->error . '"';
 		$self->warn;
 		return undef;
 	}
@@ -1200,16 +1390,11 @@ sub getUserEntry {
 
 	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user}, $args{attrs} );
 	if ( !defined($entry) ) {
-		# _getLDAPUserEntry sets an error (32) on a genuine search failure; only
-		# fall back to "does not exist" (17) when the miss was clean, so a real
-		# LDAP/filter error is not masked as a plain not-found.
-		if ( !$self->{error} ) {
-			$self->{error}       = 17;
-			$self->{errorString} = 'The user "' . $args{user} . '" does not exists';
-		}
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exists';
 		$self->warn;
 		return undef;
-	} ## end if ( !defined($entry) )
+	}
 
 	return $entry;
 } ## end sub getUserEntry
@@ -1292,18 +1477,18 @@ sub groupAddUser {
 
 	#update the entry
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
-		$self->{error} = 13;
+	if ( $mesg2->code ) {
+		$self->{error} = 34;
 		$self->{errorString}
 			= 'Adding the user, "'
 			. $args{user}
 			. '", to  "'
 			. $entry->dn
-			. '" failed. $mesg2->{errorMessage}="'
-			. $mesg2->{errorMessage} . '"';
+			. '" failed. $mesg2->error="'
+			. $mesg2->error . '"';
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	#dump the entry if asked
 	if ( $args{dump} ) {
@@ -1389,6 +1574,28 @@ sub groupGIDchange {
 	}
 	my $gid = $entry->get_value('gidNumber');
 
+	$self->_checkGIDfree( $ldap, $args{gid}, $args{group} ) or return undef;
+
+	#find the users that need updated prior to changing anything, so nothing is changed if this fails
+	if ( !defined( $args{userUpdate} ) ) {
+		$args{userUpdate} = $self->{ini}->{''}->{userUpdate};
+	}
+	my $users = [];
+	if ( $args{userUpdate} ) {
+		my $search_error;
+		( $users, $search_error ) = $self->_pagedSearch(
+			$ldap,
+			base   => $self->{ini}->{''}->{userbase},
+			filter => '(&(objectClass=posixAccount)(gidNumber=' . escape_filter_value($gid) . '))',
+		);
+		if ( !defined($users) ) {
+			$self->{error}       = 37;
+			$self->{errorString} = 'Searching for users with the GID "' . $gid . '" failed: ' . $search_error;
+			$self->warn;
+			return undef;
+		}
+	} ## end if ( $args{userUpdate} )
+
 	$entry->delete( gidNumber => $gid );
 	$entry->add( gidNumber => $args{gid} );
 
@@ -1407,7 +1614,7 @@ sub groupGIDchange {
 
 	#update the entry
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 29;
 		$self->{errorString}
 			= 'Updating the GID from "'
@@ -1416,55 +1623,24 @@ sub groupGIDchange {
 			. $args{gid}
 			. '" for "'
 			. $entry->dn
-			. '" failed. $mesg2->{errorMEssage}="'
-			. $mesg2->{errorMessage} . '"';
+			. '" failed. $mesg2->error="'
+			. $mesg2->error . '"';
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	#dump the entry if asked
 	if ( $args{dump} ) {
 		$entry->dump;
 	}
 
-	#return successfully now if don't have to update any possible users
-	if ( !defined( $args{userUpdate} ) ) {
-		$args{userUpdate} = $self->{ini}->{''}->{userUpdate};
-	}
-	if ( !$args{userUpdate} ) {
-		return 1;
-	}
-
-	#we now do another search for the purpose of updating any users with the old GID
-	my $mesg3 = $ldap->search(
-		base   => $self->{ini}->{''}->{userbase},
-		filter => '(&(objectClass=posixAccount) (gidNumber=' . escape_filter_value($gid) . '))'
-	);
-	if ( $mesg3->{errorMessage} ne '' ) {
-		$self->{error} = 37;
-		$self->{errorString}
-			= 'The search for posixAccounts entries that need updating failed. base="'
-			. $self->{ini}->{''}->{userbase}
-			. '" $mesg3->{errorMessage}="'
-			. $mesg3->{errorMessage} . '"';
-		$self->warn;
-		return undef;
-	} ## end if ( $mesg3->{errorMessage} ne '' )
-	$entry = $mesg3->pop_entry;
-
-	#if no entries are found, nothing needs updated
-	if ( !defined($entry) ) {
-		return 1;
-	}
-
-	#go through each one and update it
-	my $loop = 1;
-	while ($loop) {
-		$entry->delete( 'gidNumber' => $gid );
-		$entry->add( gidNumber => $args{gid} );
+	#update the users found above
+	for my $user_entry ( @{$users} ) {
+		$user_entry->delete( 'gidNumber' => $gid );
+		$user_entry->add( gidNumber => $args{gid} );
 
 		#update the entry
-		my $mesg4 = $entry->update($ldap);
+		my $mesg4 = $user_entry->update($ldap);
 		if ( $mesg4->code ) {
 			$self->{error} = 29;
 			$self->{errorString}
@@ -1473,7 +1649,7 @@ sub groupGIDchange {
 				. '" from "'
 				. $gid
 				. '" for  "'
-				. $entry->dn
+				. $user_entry->dn
 				. '" failed. $mesg4->error="'
 				. $mesg4->error . '"';
 			$self->warn;
@@ -1482,15 +1658,10 @@ sub groupGIDchange {
 
 		#dump the entry if asked
 		if ( $args{dump} ) {
-			$entry->dump;
+			$user_entry->dump;
 		}
 
-		#get the next entry and decide it it should continue or not
-		$entry = $mesg3->pop_entry;
-		if ( !defined($entry) ) {
-			$loop = 0;
-		}
-	} ## end while ($loop)
+	} ## end for my $user_entry ( @{$users} )
 
 	return 1;
 } ## end sub groupGIDchange
@@ -1544,6 +1715,8 @@ sub groupDescriptionChange {
 
 	my $new_desc = $args{description} // '';
 	if ( $new_desc eq '' ) {
+		#nothing to do if there is none
+		return 1 if !$entry->exists('description');
 		$entry->delete('description');
 	} else {
 		$entry->replace( description => $new_desc );
@@ -1638,18 +1811,18 @@ sub groupRemoveUser {
 
 	#update the entry
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
-		$self->{error} = 13;
+	if ( $mesg2->code ) {
+		$self->{error} = 25;
 		$self->{errorString}
 			= 'Removing the user, "'
 			. $args{user}
 			. '", from  "'
 			. $entry->dn
-			. '" failed. $mesg2->{errorMessage}="'
-			. $mesg2->{errorMessage} . '"';
+			. '" failed. $mesg2->error="'
+			. $mesg2->error . '"';
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	#dump the entry if asked
 	if ( $args{dump} ) {
@@ -1661,7 +1834,8 @@ sub groupRemoveUser {
 
 =head2 groupClean
 
-This checks through the groups setup in LDAP and removes any group that does not exist.
+This checks through the groups setup in LDAP and removes any members that do not exist.
+If NSScheck is true, users that only exist in NSS are kept.
 
 =head3 args hash
 
@@ -1690,22 +1864,23 @@ sub groupClean {
 	my $ldap = $self->connect();
 
 	#search and get the first entry
-	my $mesg = $ldap->search(
+	my ( $entries, $search_error ) = $self->_pagedSearch(
+		$ldap,
 		base   => $self->{ini}->{''}->{groupbase},
 		filter => '(objectClass=posixGroup)',
 	);
-	if ( $mesg->{errorMessage} ne '' ) {
+	if ( !defined($entries) ) {
 		$self->{error} = 27;
 		$self->{errorString}
 			= 'Fetching a list of posixGroup objects under "'
 			. $self->{ini}->{''}->{groupbase} . '"'
-			. $mesg->{errorMessage} . '"';
+			. $search_error . '"';
 		$self->warn;
 		return undef;
 	}
 
 	#get the first entry
-	my $entry = $mesg->pop_entry;
+	my $entry = pop( @{$entries} );
 
 	#if the entry is not defined, there are no groups
 	if ( !defined($entry) ) {
@@ -1723,8 +1898,9 @@ sub groupClean {
 			my $changed = 0;    #records if any changes have happened or not
 			while ( defined( $members[$int] ) ) {
 				my $member_entry = $self->_getLDAPUserEntry( $ldap, $members[$int] );
-				#if it is not defined, it means the user does not exist
-				if ( !defined($member_entry) ) {
+				my ($nss_name) = $self->_nssUserByName( $members[$int] );
+				#if neither is defined, it means the user does not exist
+				if ( !defined($member_entry) && !defined($nss_name) ) {
 					$entry->delete( 'memberUid' => $members[$int] );
 					$changed = 1;
 				}
@@ -1732,23 +1908,16 @@ sub groupClean {
 				$int++;
 			} ## end while ( defined( $members[$int] ) )
 
-			# The per-member existence checks are cleanup lookups; clear any
-			# search error they recorded so it does not leak past this loop.
-			$self->errorblank;
-
 			#if it changed, update it
 			if ($changed) {
 				my $mesg2 = $entry->update($ldap);
-				if ( $mesg->{errorMessage} ne '' ) {
-					$self->{error} = 28;
+				if ( $mesg2->code ) {
+					$self->{error} = 25;
 					$self->{errorString}
-						= 'Failed to update the entry, "'
-						. $entry->dn
-						. '". $mesg2->{errorMessage}="'
-						. $mesg2->{errorMessage} . '"';
+						= 'Failed to update the entry, "' . $entry->dn . '". $mesg2->error="' . $mesg2->error . '"';
 					$self->warn;
 					return undef;
-				} ## end if ( $mesg->{errorMessage} ne '' )
+				}
 				if ( $args{dump} ) {
 					$entry->dump;
 				}
@@ -1756,7 +1925,7 @@ sub groupClean {
 		} ## end if ( defined( $members[0] ) )
 
 		#get the next entry
-		$entry = $mesg->pop_entry;
+		$entry = pop( @{$entries} );
 		#exit this loop if it is not defined... meaning we reached the end
 		if ( !defined($entry) ) {
 			$loop = 0;
@@ -1788,29 +1957,20 @@ sub getGroups {
 
 	my $ldap = $self->connect();
 
-	my $mesg = $ldap->search(
+	my ( $entries, $search_error ) = $self->_pagedSearch(
+		$ldap,
 		base   => $self->{ini}->{''}->{groupbase},
 		filter => '(objectClass=posixGroup)',
 	);
-	if ( $mesg->{errorMessage} ne '' ) {
+	if ( !defined($entries) ) {
 		$self->{error} = 27;
 		$self->{errorString}
-			= 'Fetching posixGroup objects under "'
-			. $self->{ini}->{''}->{groupbase}
-			. '" failed. '
-			. $mesg->{errorMessage};
+			= 'Fetching posixGroup objects under "' . $self->{ini}->{''}->{groupbase} . '" failed. ' . $search_error;
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg->{errorMessage} ne '' )
-
-	my @groups;
-	my $entry = $mesg->pop_entry;
-	while ( defined($entry) ) {
-		push @groups, $entry;
-		$entry = $mesg->pop_entry;
 	}
 
-	return \@groups;
+	return $entries;
 } ## end sub getGroups
 
 =head2 getUsers
@@ -1836,29 +1996,20 @@ sub getUsers {
 
 	my $ldap = $self->connect();
 
-	my $mesg = $ldap->search(
+	my ( $entries, $search_error ) = $self->_pagedSearch(
+		$ldap,
 		base   => $self->{ini}->{''}->{userbase},
 		filter => '(objectClass=posixAccount)',
 	);
-	if ( $mesg->{errorMessage} ne '' ) {
+	if ( !defined($entries) ) {
 		$self->{error} = 37;
 		$self->{errorString}
-			= 'Fetching posixAccount objects under "'
-			. $self->{ini}->{''}->{userbase}
-			. '" failed. '
-			. $mesg->{errorMessage};
+			= 'Fetching posixAccount objects under "' . $self->{ini}->{''}->{userbase} . '" failed. ' . $search_error;
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg->{errorMessage} ne '' )
-
-	my @users;
-	my $entry = $mesg->pop_entry;
-	while ( defined($entry) ) {
-		push @users, $entry;
-		$entry = $mesg->pop_entry;
 	}
 
-	return \@users;
+	return $entries;
 } ## end sub getUsers
 
 =head2 isLDAPgroup
@@ -2018,19 +2169,20 @@ sub onlyMember {
 	my $gid = $usr_entry->get_value('gidNumber');
 
 	#it is not the only member if it is the primary group of any other users
-	my $primary_mesg = $ldap->search(
+	my ( $primary_users, $search_error ) = $self->_pagedSearch(
+		$ldap,
 		base   => $self->{ini}->{''}->{userbase},
 		filter => '(&(objectClass=posixAccount)(gidNumber=' . escape_filter_value($ggid) . '))',
 		attrs  => ['uid'],
 	);
-	if ( $primary_mesg->code ) {
+	if ( !defined($primary_users) ) {
 		$self->{error} = 37;
 		$self->{errorString}
-			= 'Searching for users with "' . $args{group} . '" as the primary group failed: ' . $primary_mesg->error;
+			= 'Searching for users with "' . $args{group} . '" as the primary group failed: ' . $search_error;
 		$self->warn;
 		return undef;
 	}
-	if ( grep { $_->dn ne $usr_entry->dn } $primary_mesg->entries ) {
+	if ( grep { $_->dn ne $usr_entry->dn } @{$primary_users} ) {
 		return undef;
 	}
 
@@ -2230,6 +2382,12 @@ sub removeUserFromGroups {
 		base   => $self->{ini}->{''}->{groupbase},
 		filter => '(&(objectClass=posixGroup) (memberUid=' . escape_filter_value($user) . '))'
 	);
+	if ( $mesg->code ) {
+		$self->{error}       = 27;
+		$self->{errorString} = 'Searching for groups with "' . $user . '" as a member failed: ' . $mesg->error;
+		$self->warn;
+		return undef;
+	}
 	my $entry = $mesg->pop_entry;
 
 	#no groups with this user in them were found
@@ -2244,18 +2402,18 @@ sub removeUserFromGroups {
 		$entry->delete( 'memberUid' => $user );
 		my $mesg2 = $entry->update($ldap);
 		#handles any errors
-		if ( $mesg2->{errorMessage} ne '' ) {
+		if ( $mesg2->code ) {
 			$self->{error} = 25;
 			$self->{errorString}
 				= 'Deleting memberUid='
 				. $user
 				. ' from the entry "'
 				. $entry->dn
-				. '" failed. $mesg2->{errorMessage}="'
-				. $mesg2->{errorMessage} . '"';
+				. '" failed. $mesg2->error="'
+				. $mesg2->error . '"';
 			$self->warn;
 			return undef;
-		} ## end if ( $mesg2->{errorMessage} ne '' )
+		} ## end if ( $mesg2->code )
 
 		#get the next entry
 		$entry = $mesg->pop_entry;
@@ -2350,7 +2508,7 @@ sub addNetgroup {
 
 	# builds the nisNetgroup entry
 	my $entry = Net::LDAP::Entry->new;
-	$entry->dn( 'cn=' . $args{group} . ',' . $self->{ini}->{''}->{netgroupbase} );
+	$entry->dn( 'cn=' . escape_dn_value( $args{group} ) . ',' . $self->{ini}->{''}->{netgroupbase} );
 	$entry->add(
 		objectClass => [ 'nisNetgroup', 'top' ],
 		cn          => [ $args{group} ],
@@ -2412,9 +2570,9 @@ sub deleteNetgroup {
 		base   => $self->{ini}->{''}->{netgroupbase},
 		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
 	);
-	if ( $mesg->{errorMessage} ne '' ) {
+	if ( $mesg->code ) {
 		$self->{error}       = 27;
-		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->{errorMessage};
+		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->error;
 		$self->warn;
 		return undef;
 	}
@@ -2455,29 +2613,23 @@ sub getNetgroups {
 	$self->errorblank;
 
 	my $ldap = $self->connect();
-	my $mesg = $ldap->search(
+	my ( $entries, $search_error ) = $self->_pagedSearch(
+		$ldap,
 		base   => $self->{ini}->{''}->{netgroupbase},
 		filter => '(objectClass=nisNetgroup)'
 	);
-	if ( $mesg->{errorMessage} ne '' ) {
+	if ( !defined($entries) ) {
 		$self->{error} = 27;
 		$self->{errorString}
 			= 'Fetching nisNetgroup objects under "'
 			. $self->{ini}->{''}->{netgroupbase}
 			. '" failed: '
-			. $mesg->{errorMessage};
+			. $search_error;
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg->{errorMessage} ne '' )
+	} ## end if ( !defined($entries) )
 
-	my @entries;
-	my $entry = $mesg->pop_entry;
-	while ( defined($entry) ) {
-		push @entries, $entry;
-		$entry = $mesg->pop_entry;
-	}
-
-	return \@entries;
+	return $entries;
 } ## end sub getNetgroups
 
 =head2 getNetgroupEntry
@@ -2515,9 +2667,9 @@ sub getNetgroupEntry {
 		base   => $self->{ini}->{''}->{netgroupbase},
 		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
 	);
-	if ( $mesg->{errorMessage} ne '' ) {
+	if ( $mesg->code ) {
 		$self->{error}       = 27;
-		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->{errorMessage};
+		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->error;
 		$self->warn;
 		return undef;
 	}
@@ -2573,9 +2725,9 @@ sub netgroupDescriptionChange {
 		base   => $self->{ini}->{''}->{netgroupbase},
 		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
 	);
-	if ( $mesg->{errorMessage} ne '' ) {
+	if ( $mesg->code ) {
 		$self->{error}       = 27;
-		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->{errorMessage};
+		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->error;
 		$self->warn;
 		return undef;
 	}
@@ -2590,6 +2742,8 @@ sub netgroupDescriptionChange {
 
 	my $new_desc = $args{description} // '';
 	if ( $new_desc eq '' ) {
+		#nothing to do if there is none
+		return 1 if !$entry->exists('description');
 		$entry->delete('description');
 	} else {
 		$entry->replace( description => $new_desc );
@@ -2652,9 +2806,9 @@ sub netgroupTripleAdd {
 		base   => $self->{ini}->{''}->{netgroupbase},
 		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
 	);
-	if ( $mesg->{errorMessage} ne '' ) {
+	if ( $mesg->code ) {
 		$self->{error}       = 27;
-		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->{errorMessage};
+		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->error;
 		$self->warn;
 		return undef;
 	}
@@ -2726,9 +2880,9 @@ sub netgroupTripleRemove {
 		base   => $self->{ini}->{''}->{netgroupbase},
 		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
 	);
-	if ( $mesg->{errorMessage} ne '' ) {
+	if ( $mesg->code ) {
 		$self->{error}       = 27;
-		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->{errorMessage};
+		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->error;
 		$self->warn;
 		return undef;
 	}
@@ -2800,9 +2954,9 @@ sub netgroupMemberAdd {
 		base   => $self->{ini}->{''}->{netgroupbase},
 		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
 	);
-	if ( $mesg->{errorMessage} ne '' ) {
+	if ( $mesg->code ) {
 		$self->{error}       = 27;
-		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->{errorMessage};
+		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->error;
 		$self->warn;
 		return undef;
 	}
@@ -2874,9 +3028,9 @@ sub netgroupMemberRemove {
 		base   => $self->{ini}->{''}->{netgroupbase},
 		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
 	);
-	if ( $mesg->{errorMessage} ne '' ) {
+	if ( $mesg->code ) {
 		$self->{error}       = 27;
-		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->{errorMessage};
+		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->error;
 		$self->warn;
 		return undef;
 	}
@@ -2926,7 +3080,8 @@ sub readConfig {
 	}
 
 	#reads the config
-	my $ini = ReadINI($config);
+	#systemvars is off as otherwise something like %HOME% in a password would be replaced
+	my $ini = ReadINI( $config, systemvars => 0 );
 
 	#errors if it is not defined... meaning it errored
 	if ( !defined($ini) ) {
@@ -2972,10 +3127,12 @@ sub readConfig {
 		$ini->{''}->{HOMEproto} = '/home/%%USERNAME%%/';
 	}
 	if ( !defined( $ini->{''}->{skeletonHome} ) ) {
-		$ini->{''}->{skeletonHome} = '/etc/skel/';
+		#/usr/share/skel/ is where it is on FreeBSD
+		my ($skeleton) = grep { -d $_ } ( '/etc/skel/', '/usr/share/skel/' );
+		$ini->{''}->{skeletonHome} = $skeleton // '';
 	}
 	if ( !defined( $ini->{''}->{chmodValue} ) ) {
-		$ini->{''}->{chmodValue} = '640';
+		$ini->{''}->{chmodValue} = 'u=rwX,g=rX,o=';
 	}
 	if ( !defined( $ini->{''}->{chmodHome} ) ) {
 		$ini->{''}->{chmodHome} = '1';
@@ -3002,7 +3159,7 @@ sub readConfig {
 		$ini->{''}->{TLSverify} = 'none';
 	}
 	if ( !defined( $ini->{''}->{SSLversion} ) ) {
-		$ini->{''}->{SSLversion} = 'tlsv1';
+		$ini->{''}->{SSLversion} = '';
 	}
 	if ( !defined( $ini->{''}->{SSLciphers} ) ) {
 		$ini->{''}->{SSLciphers} = 'ALL';
@@ -3089,10 +3246,9 @@ sub userGECOSchange {
 		$self->warn;
 		return undef;
 	}
-	my $gecos = $entry->get_value('gecos');
+	my $gecos = $entry->get_value('gecos') // '';
 
-	$entry->delete( gecos => $gecos );
-	$entry->add( gecos => $args{gecos} );
+	$entry->replace( gecos => $args{gecos} );
 
 	#call a plugin if needed
 	if ( defined( $self->{ini}->{''}->{pluginUserGECOSchange} ) ) {
@@ -3109,7 +3265,7 @@ sub userGECOSchange {
 
 	#update the entry
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
 			= 'Changing the GECOS to "'
@@ -3118,11 +3274,11 @@ sub userGECOSchange {
 			. $gecos
 			. '" for  "'
 			. $entry->dn
-			. '" failed. $mesg2->{errorMessage}="'
-			. $mesg2->{errorMessage} . '"';
+			. '" failed. $mesg2->error="'
+			. $mesg2->error . '"';
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	#dump the entry if asked
 	if ( $args{dump} ) {
@@ -3192,10 +3348,9 @@ sub userShellChange {
 		$self->warn;
 		return undef;
 	}
-	my $shell = $entry->get_value('loginShell');
+	my $shell = $entry->get_value('loginShell') // '';
 
-	$entry->delete( loginShell => $shell );
-	$entry->add( loginShell => $args{shell} );
+	$entry->replace( loginShell => $args{shell} );
 
 	#call a plugin if needed
 	if ( defined( $self->{ini}->{''}->{pluginUserShellChange} ) ) {
@@ -3212,7 +3367,7 @@ sub userShellChange {
 
 	#update the entry
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
 			= 'Changing the Shell to "'
@@ -3221,11 +3376,11 @@ sub userShellChange {
 			. $shell
 			. '" for  "'
 			. $entry->dn
-			. '" failed. $mesg2->{errorMessage}="'
-			. $mesg2->{errorMessage} . '"';
+			. '" failed. $mesg2->error="'
+			. $mesg2->error . '"';
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	#dump the entry if asked
 	if ( $args{dump} ) {
@@ -3315,7 +3470,7 @@ sub userHomeChange {
 
 	#update the entry
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
 			= 'Changing the home directory to "'
@@ -3324,11 +3479,11 @@ sub userHomeChange {
 			. $dir
 			. '" for "'
 			. $entry->dn
-			. '" failed. $mesg2->{errorMessage}="'
-			. $mesg2->{errorMessage} . '"';
+			. '" failed. $mesg2->error="'
+			. $mesg2->error . '"';
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	#dump the entry if asked
 	if ( $args{dump} ) {
@@ -3446,12 +3601,10 @@ sub userSetPass {
 	my $dn = $entry->dn;
 
 	my $mesg2 = $ldap->set_password( user => $dn, newpasswd => $args{pass} );
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 36;
 		$self->{errorString}
-			= 'Setting the password for the user under "'
-			. $self->{ini}->{''}->{userbase} . '"'
-			. $mesg2->{errorMessage} . '"';
+			= 'Setting the password for the user under "' . $self->{ini}->{''}->{userbase} . '"' . $mesg2->error . '"';
 		$self->warn;
 		return undef;
 	}
@@ -3467,22 +3620,25 @@ sub userSetPass {
 			\%args
 		);
 		return undef if $self->error;
-	} else {
+	} ## end if ( defined( $self->{ini}->{''}->{pluginUserSetPass...}))
+
+	#nothing to update if there was no plugin or it did not change the entry
+	if ( !$entry->changes ) {
 		return 1;
 	}
 
 	#update the entry
 	my $mesg3 = $entry->update($ldap);
-	if ( $mesg3->{errorMessage} ne '' ) {
-		$self->{error} = 34;
+	if ( $mesg3->code ) {
+		$self->{error} = 46;
 		$self->{errorString}
 			= 'Calling the update method on the entry, "'
 			. $entry->dn
-			. '", failed. $mesg3->{errorMessage}="'
-			. $mesg3->{errorMessage} . '"';
+			. '", failed. $mesg3->error="'
+			. $mesg3->error . '"';
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg3->{errorMessage} ne '' )
+	} ## end if ( $mesg3->code )
 
 	return 1;
 } ## end sub userSetPass
@@ -3621,6 +3777,12 @@ sub userGIDchange {
 		base   => $self->{ini}->{''}->{groupbase},
 		filter => '(&(objectClass=posixGroup)(gidNumber=' . escape_filter_value( $args{gid} ) . '))',
 	);
+	if ( $new_grp_mesg->code ) {
+		$self->{error}       = 27;
+		$self->{errorString} = 'Searching for the GID "' . $args{gid} . '" failed: ' . $new_grp_mesg->error;
+		$self->warn;
+		return undef;
+	}
 	if ( !defined( $new_grp_mesg->pop_entry ) ) {
 		$self->{error}       = 14;
 		$self->{errorString} = 'The group specified by GID "' . $args{gid} . '" does not exist';
@@ -3646,7 +3808,7 @@ sub userGIDchange {
 
 	#update the entry
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 29;
 		$self->{errorString}
 			= 'Changing the GID to "'
@@ -3655,11 +3817,11 @@ sub userGIDchange {
 			. $gid
 			. '" for  "'
 			. $entry->dn
-			. '" failed. $mesg2->{errorMessage}="'
-			. $mesg2->{errorMessage} . '"';
+			. '" failed. $mesg2->error="'
+			. $mesg2->error . '"';
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	#dump the entry if asked
 	if ( $args{dump} ) {
@@ -3739,6 +3901,8 @@ sub userUIDchange {
 	}
 	my $uid = $entry->get_value('uidNumber');
 
+	$self->_checkUIDfree( $ldap, $args{uid}, $args{user} ) or return undef;
+
 	$entry->delete( uidNumber => $uid );
 	$entry->add( uidNumber => $args{uid} );
 
@@ -3748,7 +3912,7 @@ sub userUIDchange {
 			{
 				ldap  => $ldap,
 				entry => $entry,
-				do    => 'pluginUserGIDchange',
+				do    => 'pluginUserUIDchange',
 			},
 			\%args
 		);
@@ -3757,7 +3921,7 @@ sub userUIDchange {
 
 	#update the entry
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 31;
 		$self->{errorString}
 			= 'Changing the UID to "'
@@ -3766,11 +3930,11 @@ sub userUIDchange {
 			. $uid
 			. '" for  "'
 			. $entry->dn
-			. '" failed. $mesg2->{errorMessage}="'
-			. $mesg2->{errorMessage} . '"';
+			. '" failed. $mesg2->error="'
+			. $mesg2->error . '"';
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	#dump the entry if asked
 	if ( $args{dump} ) {
@@ -3788,6 +3952,10 @@ C<objectClass> attribute.  If any are missing they are added to the in-memory
 entry.  If C<person> is being added and the entry has no C<sn> value, C<sn>
 is set to C<$user> as a fallback, since C<sn> is a mandatory attribute of the
 C<person> schema.
+
+Some servers, such as OpenLDAP, refuse this for entries that have the C<account>
+objectClass, which includes any created by L</addUser>. Those need to be converted
+via L</userConvertToInetOrgPerson> first.
 
 The entry is B<not> written back to LDAP by this method - call
 C<< $entry->update($ldap) >> afterwards as usual.
@@ -3825,6 +3993,28 @@ sub ensureInetOrgPerson {
 		}
 	}
 } ## end sub ensureInetOrgPerson
+
+# Gets the error string for a failed update that included ensureInetOrgPerson. Some
+# servers, such as OpenLDAP, refuse to change the structural objectClass of a entry, so
+# this says what to do about it if that is why it failed.
+#
+# args...
+#
+# - $mesg :: The failed Net::LDAP::Message object, as returned by the update method of
+#       Net::LDAP::Entry.
+#
+# Returns the error as a string.
+#
+#     $self->{errorString} = 'Adding mail failed: ' . $self->_inetOrgPersonError($mesg);
+sub _inetOrgPersonError {
+	my ( $self, $mesg ) = @_;
+
+	if ( $mesg->code == LDAP_OBJECT_CLASS_VIOLATION ) {
+		return $mesg->error . ' (the user may need to be converted via userConvertToInetOrgPerson first)';
+	}
+
+	return $mesg->error;
+}
 
 =head2 userTitleChange
 
@@ -3888,13 +4078,18 @@ sub userTitleChange {
 	$entry->add( title => $args{title} );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
-			= 'Changing title to "' . $args{title} . '" for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+			= 'Changing title to "'
+			. $args{title}
+			. '" for "'
+			. $entry->dn
+			. '" failed: '
+			. $self->_inetOrgPersonError($mesg2);
 		$self->warn;
 		return undef;
-	}
+	} ## end if ( $mesg2->code )
 
 	$entry->dump if $args{dump};
 	return 1;
@@ -3962,7 +4157,7 @@ sub userRoomNumberChange {
 	$entry->add( roomNumber => $args{roomNumber} );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
 			= 'Changing roomNumber to "'
@@ -3970,10 +4165,10 @@ sub userRoomNumberChange {
 			. '" for "'
 			. $entry->dn
 			. '" failed: '
-			. $mesg2->{errorMessage};
+			. $self->_inetOrgPersonError($mesg2);
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	$entry->dump if $args{dump};
 	return 1;
@@ -4041,7 +4236,7 @@ sub userEmployeeNumberChange {
 	$entry->add( employeeNumber => $args{employeeNumber} );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
 			= 'Changing employeeNumber to "'
@@ -4049,10 +4244,10 @@ sub userEmployeeNumberChange {
 			. '" for "'
 			. $entry->dn
 			. '" failed: '
-			. $mesg2->{errorMessage};
+			. $self->_inetOrgPersonError($mesg2);
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	$entry->dump if $args{dump};
 	return 1;
@@ -4120,7 +4315,7 @@ sub userEmployeeTypeChange {
 	$entry->add( employeeType => $args{employeeType} );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
 			= 'Changing employeeType to "'
@@ -4128,10 +4323,10 @@ sub userEmployeeTypeChange {
 			. '" for "'
 			. $entry->dn
 			. '" failed: '
-			. $mesg2->{errorMessage};
+			. $self->_inetOrgPersonError($mesg2);
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	$entry->dump if $args{dump};
 	return 1;
@@ -4197,13 +4392,18 @@ sub userMailAdd {
 	$entry->add( mail => $args{mail} );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
-			= 'Adding mail "' . $args{mail} . '" for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+			= 'Adding mail "'
+			. $args{mail}
+			. '" for "'
+			. $entry->dn
+			. '" failed: '
+			. $self->_inetOrgPersonError($mesg2);
 		$self->warn;
 		return undef;
-	}
+	} ## end if ( $mesg2->code )
 
 	$entry->dump if $args{dump};
 	return 1;
@@ -4268,10 +4468,9 @@ sub userMailRemove {
 	$entry->delete( mail => [ $args{mail} ] );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
-		$self->{error} = 34;
-		$self->{errorString}
-			= 'Removing mail "' . $args{mail} . '" for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+	if ( $mesg2->code ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Removing mail "' . $args{mail} . '" for "' . $entry->dn . '" failed: ' . $mesg2->error;
 		$self->warn;
 		return undef;
 	}
@@ -4340,7 +4539,7 @@ sub userTelephoneNumberAdd {
 	$entry->add( telephoneNumber => $args{telephoneNumber} );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
 			= 'Adding telephoneNumber "'
@@ -4348,10 +4547,10 @@ sub userTelephoneNumberAdd {
 			. '" for "'
 			. $entry->dn
 			. '" failed: '
-			. $mesg2->{errorMessage};
+			. $self->_inetOrgPersonError($mesg2);
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	$entry->dump if $args{dump};
 	return 1;
@@ -4416,7 +4615,7 @@ sub userTelephoneNumberRemove {
 	$entry->delete( telephoneNumber => [ $args{telephoneNumber} ] );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
 			= 'Removing telephoneNumber "'
@@ -4424,10 +4623,10 @@ sub userTelephoneNumberRemove {
 			. '" for "'
 			. $entry->dn
 			. '" failed: '
-			. $mesg2->{errorMessage};
+			. $mesg2->error;
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	$entry->dump if $args{dump};
 	return 1;
@@ -4493,13 +4692,18 @@ sub userMobileAdd {
 	$entry->add( mobile => $args{mobile} );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
-			= 'Adding mobile "' . $args{mobile} . '" for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+			= 'Adding mobile "'
+			. $args{mobile}
+			. '" for "'
+			. $entry->dn
+			. '" failed: '
+			. $self->_inetOrgPersonError($mesg2);
 		$self->warn;
 		return undef;
-	}
+	} ## end if ( $mesg2->code )
 
 	$entry->dump if $args{dump};
 	return 1;
@@ -4564,10 +4768,10 @@ sub userMobileRemove {
 	$entry->delete( mobile => [ $args{mobile} ] );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
-			= 'Removing mobile "' . $args{mobile} . '" for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+			= 'Removing mobile "' . $args{mobile} . '" for "' . $entry->dn . '" failed: ' . $mesg2->error;
 		$self->warn;
 		return undef;
 	}
@@ -4636,7 +4840,7 @@ sub userPreferredLanguageAdd {
 	$entry->add( preferredLanguage => $args{preferredLanguage} );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
 			= 'Adding preferredLanguage "'
@@ -4644,10 +4848,10 @@ sub userPreferredLanguageAdd {
 			. '" for "'
 			. $entry->dn
 			. '" failed: '
-			. $mesg2->{errorMessage};
+			. $self->_inetOrgPersonError($mesg2);
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	$entry->dump if $args{dump};
 	return 1;
@@ -4712,7 +4916,7 @@ sub userPreferredLanguageRemove {
 	$entry->delete( preferredLanguage => [ $args{preferredLanguage} ] );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
 			= 'Removing preferredLanguage "'
@@ -4720,10 +4924,10 @@ sub userPreferredLanguageRemove {
 			. '" for "'
 			. $entry->dn
 			. '" failed: '
-			. $mesg2->{errorMessage};
+			. $mesg2->error;
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	$entry->dump if $args{dump};
 	return 1;
@@ -4789,7 +4993,7 @@ sub userLabeledURIAdd {
 	$entry->add( labeledURI => $args{labeledURI} );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
 			= 'Adding labeledURI "'
@@ -4797,10 +5001,10 @@ sub userLabeledURIAdd {
 			. '" for "'
 			. $entry->dn
 			. '" failed: '
-			. $mesg2->{errorMessage};
+			. $self->_inetOrgPersonError($mesg2);
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	$entry->dump if $args{dump};
 	return 1;
@@ -4865,18 +5069,13 @@ sub userLabeledURIRemove {
 	$entry->delete( labeledURI => [ $args{labeledURI} ] );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
-			= 'Removing labeledURI "'
-			. $args{labeledURI}
-			. '" for "'
-			. $entry->dn
-			. '" failed: '
-			. $mesg2->{errorMessage};
+			= 'Removing labeledURI "' . $args{labeledURI} . '" for "' . $entry->dn . '" failed: ' . $mesg2->error;
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	}
 
 	$entry->dump if $args{dump};
 	return 1;
@@ -4944,13 +5143,18 @@ sub userSNchange {
 	$entry->add( sn => $args{sn} );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
-			= 'Changing sn to "' . $args{sn} . '" for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+			= 'Changing sn to "'
+			. $args{sn}
+			. '" for "'
+			. $entry->dn
+			. '" failed: '
+			. $self->_inetOrgPersonError($mesg2);
 		$self->warn;
 		return undef;
-	}
+	} ## end if ( $mesg2->code )
 
 	$entry->dump if $args{dump};
 	return 1;
@@ -5018,7 +5222,7 @@ sub userGivenNameChange {
 	$entry->add( givenName => $args{givenName} );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
 			= 'Changing givenName to "'
@@ -5026,10 +5230,10 @@ sub userGivenNameChange {
 			. '" for "'
 			. $entry->dn
 			. '" failed: '
-			. $mesg2->{errorMessage};
+			. $self->_inetOrgPersonError($mesg2);
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	$entry->dump if $args{dump};
 	return 1;
@@ -5097,7 +5301,7 @@ sub userDisplayNameChange {
 	$entry->add( displayName => $args{displayName} );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error} = 34;
 		$self->{errorString}
 			= 'Changing displayName to "'
@@ -5105,10 +5309,10 @@ sub userDisplayNameChange {
 			. '" for "'
 			. $entry->dn
 			. '" failed: '
-			. $mesg2->{errorMessage};
+			. $self->_inetOrgPersonError($mesg2);
 		$self->warn;
 		return undef;
-	} ## end if ( $mesg2->{errorMessage} ne '' )
+	} ## end if ( $mesg2->code )
 
 	$entry->dump if $args{dump};
 	return 1;
@@ -5176,9 +5380,10 @@ sub userHomePostalAddressChange {
 	$entry->add( homePostalAddress => $args{homePostalAddress} );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
-		$self->{error}       = 34;
-		$self->{errorString} = 'Changing homePostalAddress for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+	if ( $mesg2->code ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Changing homePostalAddress for "' . $entry->dn . '" failed: ' . $self->_inetOrgPersonError($mesg2);
 		$self->warn;
 		return undef;
 	}
@@ -5243,13 +5448,12 @@ sub userDescriptionAdd {
 		return undef;
 	}
 
-	$self->ensureInetOrgPerson( $entry, $args{user} );
 	$entry->add( description => $args{description} );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error}       = 34;
-		$self->{errorString} = 'Adding description for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+		$self->{errorString} = 'Adding description for "' . $entry->dn . '" failed: ' . $mesg2->error;
 		$self->warn;
 		return undef;
 	}
@@ -5317,9 +5521,9 @@ sub userDescriptionRemove {
 	$entry->delete( description => [ $args{description} ] );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error}       = 34;
-		$self->{errorString} = 'Removing description for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+		$self->{errorString} = 'Removing description for "' . $entry->dn . '" failed: ' . $mesg2->error;
 		$self->warn;
 		return undef;
 	}
@@ -5389,9 +5593,10 @@ sub userPostalAddressAdd {
 	$entry->add( postalAddress => $args{postalAddress} );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
-		$self->{error}       = 34;
-		$self->{errorString} = 'Adding postalAddress for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+	if ( $mesg2->code ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Adding postalAddress for "' . $entry->dn . '" failed: ' . $self->_inetOrgPersonError($mesg2);
 		$self->warn;
 		return undef;
 	}
@@ -5459,9 +5664,9 @@ sub userPostalAddressRemove {
 	$entry->delete( postalAddress => [ $args{postalAddress} ] );
 
 	my $mesg2 = $entry->update($ldap);
-	if ( $mesg2->{errorMessage} ne '' ) {
+	if ( $mesg2->code ) {
 		$self->{error}       = 34;
-		$self->{errorString} = 'Removing postalAddress for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+		$self->{errorString} = 'Removing postalAddress for "' . $entry->dn . '" failed: ' . $mesg2->error;
 		$self->warn;
 		return undef;
 	}
@@ -5689,10 +5894,9 @@ sub userCNadd {
 	$entry->add( cn => $args{cn} );
 
 	my $update = $entry->update($ldap);
-	if ( $update->{errorMessage} ne '' ) {
-		$self->{error} = 34;
-		$self->{errorString}
-			= 'Adding cn "' . $args{cn} . '" for "' . $entry->dn . '" failed: ' . $update->{errorMessage};
+	if ( $update->code ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Adding cn "' . $args{cn} . '" for "' . $entry->dn . '" failed: ' . $update->error;
 		$self->warn;
 		return undef;
 	}
@@ -5769,10 +5973,9 @@ sub userCNremove {
 	$entry->delete( cn => [ $args{cn} ] );
 
 	my $update = $entry->update($ldap);
-	if ( $update->{errorMessage} ne '' ) {
-		$self->{error} = 34;
-		$self->{errorString}
-			= 'Removing cn "' . $args{cn} . '" for "' . $entry->dn . '" failed: ' . $update->{errorMessage};
+	if ( $update->code ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Removing cn "' . $args{cn} . '" for "' . $entry->dn . '" failed: ' . $update->error;
 		$self->warn;
 		return undef;
 	}
@@ -6055,6 +6258,10 @@ No displayName specified.
 
 The user already has the inetOrgPerson objectClass.
 
+=head2 65, UIDexists
+
+The UID already exists.
+
 =head2 66, netgroupbaseNotConfigured
 
 The netgroupbase is not configured. Netgroup operations require the
@@ -6138,12 +6345,21 @@ the username. The default is '/home/%%USERNAME%%/'.
 
 =head2 skeletonHome
 
-This is the location that will be copied for when creating a new home directory. If this is not defined,
-a blanked one will be created. The default is '/etc/skel'.
+This is the location that will be copied for when creating a new home directory. If this is
+blank, a empty one will be created. The default is '/etc/skel/' or '/usr/share/skel/', whichever
+exists, and blank if neither does.
+
+On FreeBSD, copied files with names such as 'dot.profile' are renamed to '.profile', the same
+as pw does.
 
 =head2 chmodValue
 
-This is the numeric value the newly created home directory will be chmoded to. The default is '640'.
+This is the mode the newly created home directory and everything in it will be chmoded
+to. It may be anything chmod accepts. The default is 'u=rwX,g=rX,o='.
+
+As it is used for both files and directories, use X instead of a numeric mode. A numeric
+one either makes the directories unusable, such as 640, or all of the files executable,
+such as 750.
 
 =head2 chmodHome
 
@@ -6191,10 +6407,11 @@ The server must provide a certificate, and it must be valid.
 
 =head2 SSLversion
 
-This is the SSL versions accepted.
+This is the SSL versions accepted, in the format used by SSL_version of L<IO::Socket::SSL>.
+For example, 'TLSv1_2' or 'TLSv1_3'. Note that 'tlsv1' means only TLS 1.0, which is
+refused by current versions of OpenSSL.
 
-'sslv2', 'sslv3', 'sslv2/3', or 'tlsv1' are the possible values. The default
-is 'tlsv1'.
+The default is '', which uses the default of L<IO::Socket::SSL>.
 
 =head2 SSLciphers
 
@@ -6224,7 +6441,8 @@ The default value is '1', true.
 
 =head2 NSScheck
 
-If this is true, NSS is checked as well as LDAP for user, group, UID, and GID conflicts.
+If this is true, NSS is checked as well as LDAP for user, group, UID, and GID conflicts,
+and for if a user exists when cleaning groups.
 
 The default value is '1', true.
 

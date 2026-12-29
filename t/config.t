@@ -18,13 +18,14 @@ is( $Error::Helper::error, 1, 'and the error code is available via $Error::Helpe
 
 my $config_path = File::Spec->catfile( "$config_dir", 'plugtoolsrc' );
 open my $fh, '>', $config_path or die "could not write $config_path: $!";
-print $fh "bind=cn=admin,dc=example,dc=com\npass=testpass\n"
+print $fh "bind=cn=admin,dc=example,dc=com\npass=test%XDG_CONFIG_HOME%pass\n"
 	. "userbase=ou=users,dc=example,dc=com\ngroupbase=ou=groups,dc=example,dc=com\n";
 close $fh;
 
 my $pt = Plugtools->new;
 isa_ok( $pt, 'Plugtools' );
 is( $pt->{ini}{''}{userbase}, 'ou=users,dc=example,dc=com', 'plugtoolsrc is read by default' );
+is( $pt->{ini}{''}{pass},     'test%XDG_CONFIG_HOME%pass',  'environment variables are not expanded' );
 is( $pt->{ini}{''}{UIDstart}, 1001,                         'defaults are filled in' );
 
 @Plugtools::TestSubclass::ISA = ('Plugtools');

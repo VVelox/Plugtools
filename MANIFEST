@@ -28,5 +28,7 @@ t/lib/PlugtoolsSlapdTest.pm
 t/lib/PlugtoolsTestPlugin.pm
 t/pod-coverage.t
 t/pod.t
+t/slapd-edge-cases.t
+t/slapd-failures.t
 t/slapd-ldap-injection.t
 t/slapd-plugtools.t

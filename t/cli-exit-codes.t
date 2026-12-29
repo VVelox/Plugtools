@@ -63,6 +63,9 @@ exits_with( 254, '', $_ ) for qw(plgadd plgmod plgrm plngmod pluadd plumod plupa
 exits_with( 253, '', 'plgmod',  '-g', 'devs' );
 exits_with( 253, '', 'plngmod', '-g', 'devs' );
 exits_with( 253, '', 'plumod',  '-u', 'alice' );
+exits_with( 249, '', 'plgmod',  '-g', 'devs',  '-a', 'ad', '-u', 'alice' );
+exits_with( 249, '', 'plngmod', '-g', 'devs',  '-a', 'remove' );
+exits_with( 249, '', 'plumod',  '-u', 'alice', '-a', 'shel', '-s', '/bin/sh' );
 
 # ── Config errors ───────────────────────────────────────────────────────────
 
@@ -102,6 +105,7 @@ SKIP: {
 	exits_with( 9,   '', 'pluadd', '-u', 'alice' );
 	exits_with( 0,   '', 'plumod', '-u', 'alice', '-a', 'shell', '-s', '/bin/sh' );
 	exits_with( 17,  '', 'plurm',  '-u', 'nosuchuser' );
+	exits_with( 14,  '', 'plgrm',  '-g', 'nosuchgroup' );
 	exits_with( 0,   '', 'plgmod', '-g', 'devs', '-a', 'description', '-c', 'the devs' );
 	exits_with( 8,   '', 'plgmod', '-g', 'devs', '-a', 'gid',         '-G', 'bad' );
 	exits_with( 253, "one\ntwo\n", 'plupass', '-u', 'alice' );
@@ -120,6 +124,29 @@ SKIP: {
 	);
 	like( $output, qr/uid=bob,/, 'pluadd -l prints the new entry' );
 	ok( -e "$config_dir/home_bob/from_skeleton", 'pluadd -S is used for the new home' );
+
+	# the default mode must leave the directories usable, but not make files executable
+	exits_with( 0, '', 'pluadd', '-u', 'dave', '-g', 'devs', '-H', 1, '-O', 0, '-S', $skeleton );
+	is( ( stat "$config_dir/home_dave" )[2] & oct(7777), oct(750), 'default mode for the home directory' );
+	is( ( stat "$config_dir/home_dave/from_skeleton" )[2] & oct(7777), oct(640), 'default mode for a file in it' );
+
+	# with no skeleton, a empty home is created
+	exits_with( 0, '', 'pluadd', '-u', 'erin', '-g', 'devs', '-H', 1, '-O', 0, '-S', '' );
+	ok( -d "$config_dir/home_erin", 'blank home created when there is no skeleton' );
+
+	# dot.foo is .foo in FreeBSD skeletons
+	open my $dot_fh, '>', File::Spec->catfile( $skeleton, 'dot.profile' ) or die $!;
+	close $dot_fh;
+	exits_with( 0, '', 'pluadd', '-u', 'frank', '-g', 'devs', '-H', 1, '-O', 0, '-S', $skeleton );
+	ok( -e "$config_dir/home_frank/" . ( $^O eq 'freebsd' ? '.profile' : 'dot.profile' ),
+		'dot. files handled as the OS does' );
+
+	# the user is not in NSS, so chown fails
+	like(
+		exits_with( 23, '', 'pluadd', '-u', 'nosuchuser', '-g', 'devs', '-H', 1, '-S', '' ),
+		qr{Chowning "[^"]+" to "nosuchuser:devs" failed},
+		'failing to chown says what it was trying to chown it to'
+	);
 
 	# plgmod -U decides if users of the old GID are updated
 	my $gid_of_bob = sub { return $env->{pt}->getUserEntry( { user => 'bob' } )->get_value('gidNumber') };

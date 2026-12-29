@@ -36,6 +36,7 @@ my %WriteMakefileArgs = (
 		'String::ShellQuote'                => 0,
 		'Data::Dumper'                      => 0,
 		'Error::Helper'                     => '3.0.0',
+		'IO::Socket::SSL'                   => 0,
 	},
 	dist  => { COMPRESS => 'gzip -9f', SUFFIX => 'gz', },
 	clean => { FILES    => 'Plugtools-*' },

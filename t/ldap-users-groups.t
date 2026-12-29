@@ -348,7 +348,7 @@ ok( !$ret, 'deleted group is gone' );
 
 ( $ret, $err ) = pt_try( sub { $pt->deleteGroup('autogid') } );
 isnt( $err, '', 'deleting a nonexistent group fails' );
-is( $pt->error, 10, 'unknown group delete sets error 10' );
+is( $pt->error, 14, 'unknown group delete sets error 14' );
 
 ( $ret, $err ) = pt_try( sub { $pt->deleteGroup(undef) } );
 isnt( $err, '', 'deleteGroup without a name fails' );

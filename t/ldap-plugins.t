@@ -141,6 +141,16 @@ is( $pt->error, 41, 'unloadable plugin module sets error 41 (pluginExecFailed)' 
 
 # ── The shipped Dump plugin loads and runs ──────────────────────────────────
 
+# Changing the UID uses pluginUserUIDchange and not the one for the GID.
+{
+	local $pt->{ini}{''}{pluginUserUIDchange} = 'PlugtoolsTestPlugin';
+	my ( undef, $uid_err )
+		= pt_try(
+			sub { $pt->addUser( { user => 'uidtest' } ); $pt->userUIDchange( { user => 'uidtest', uid => 7777 } ) } );
+	is( $uid_err,                            '',                    'userUIDchange with only pluginUserUIDchange set' );
+	is( $PlugtoolsTestPlugin::CALLS[-1]{do}, 'pluginUserUIDchange', 'and it is what was called' );
+}
+
 SKIP: {
 	eval { require Plugtools::Plugins::Dump; 1 }
 		or skip 'Plugtools::Plugins::Dump not loadable', 2;

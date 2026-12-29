@@ -31,11 +31,12 @@ sub main::HELP_MESSAGE {
 		. "createHome:\n"
 		. "The this overrides the default value. If nothing is specified, the default value is '1'.\n" . "\n"
 		. "skel:\n"
-		. "This overrides the default value. If nothing is specified, '/etc/skel' is used.\n" . "\n"
+		. "This overrides the default value. If nothing is specified, the skeletonHome value from the config is used.\n"
+		. "\n"
 		. "chownHome:\n"
 		. "This overrides the default value. If nothing is specified, '1' is used.\n" . "\n"
-		. "chownValue:\n"
-		. "This overrides te default value. If nothing is specified, '640' is used.\n" . "\n"
+		. "chmodValue:\n"
+		. "This overrides te default value. If nothing is specified, 'u=rwX,g=rX,o=' is used.\n" . "\n"
 		. "For more info, see the the perldocs for Plugtools and pluadd...\n"
 		. "perldoc pluadd\n"
 		. "perldoc Plugtools\n";
@@ -137,9 +138,10 @@ Override the default of config specified setting chowning the home directory.
 
 Override the default of config specified setting chmoding the home directory.
 
-=head2 -P <chownValue>
+=head2 -P <chmodValue>
 
-Override the default of config specified setting number to use for chmoding the home directory.
+Override the default or config specified mode to use for chmoding the home directory. This may be
+anything chmod accepts.
 
 =head2 -l
 

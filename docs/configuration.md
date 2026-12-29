@@ -29,7 +29,7 @@ under them and set passwords.
 | `port`       | `389`       | LDAP port                             |
 | `starttls`   | unset       | use StartTLS after connecting         |
 | `TLSverify`  | `none`      | `none`, `optional`, or `require`      |
-| `SSLversion` | `tlsv1`     | TLS version handed to IO::Socket::SSL |
+| `SSLversion` | empty       | `SSL_version` for IO::Socket::SSL, empty for its default |
 | `SSLciphers` | `ALL`       | OpenSSL cipher string                 |
 
 For anything not on localhost you want `starttls=1` and `TLSverify=require`.
@@ -42,7 +42,7 @@ For anything not on localhost you want `starttls=1` and `TLSverify=require`.
 | `groupPrimary` | `cn`                  | attribute used in group DNs: `cn` or `gidNumber`          |
 | `UIDstart`     | `1001`                | first UID to try when picking one                         |
 | `GIDstart`     | `1001`                | first GID to try when picking one                         |
-| `NSScheck`     | `1`                   | check NSS as well as LDAP for conflicts                   |
+| `NSScheck`     | `1`                   | also check NSS for conflicts and if a user exists         |
 | `defaultShell` | `/bin/tcsh`           | shell for new users                                       |
 | `HOMEproto`    | `/home/%%USERNAME%%/` | home for new users, `%%USERNAME%%` is replaced            |
 | `userUpdate`   | `1`                   | update the primary GID of users when a group GID changes  |
@@ -56,10 +56,14 @@ These only matter on the machine that holds the home directories.
 | key            | default      | what                                      |
 |----------------|--------------|-------------------------------------------|
 | `createHome`   | `1`          | create the home directory for a new user  |
-| `skeletonHome` | `/etc/skel/` | what to copy into it                      |
+| `skeletonHome` | `/etc/skel/` or `/usr/share/skel/` | what to copy into it, empty for nothing |
 | `chownHome`    | `1`          | chown it to the user                      |
 | `chmodHome`    | `1`          | chmod it                                  |
-| `chmodValue`   | `640`        | the mode to use for that                  |
+| `chmodValue`   | `u=rwX,g=rX,o=` | the mode to use for that, see below |
+
+The mode is used for both files and directories, so use `X` rather than a numeric
+mode. With `640` nobody can enter the directories, and with `750` all of the files
+become executable.
 
 ## Netgroups
 

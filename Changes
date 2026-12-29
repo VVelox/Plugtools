@@ -3,6 +3,7 @@ Revision history for Plugtools
 2.0.0	2026-12-29
 		-BREAKING: All errors are now fatal and need to be caught via eval.
 		-BREAKING: Now require Error::Helper 3.0.0.
+		-Now require IO::Socket::SSL, for StartTLS.
 		-No longer require Sys::User::UIDhelper, Sys::Group::GIDhelper,
 			Net::LDAP::posixAccount, or Net::LDAP::posixGroup.
 		-new may now be used by subclasses.
@@ -22,6 +23,35 @@ Revision history for Plugtools
 		-Fix removing a user removing the primary group when it is still the
 			primary group of other users.
 		-Fix not being able to remove a user whose primary group is not in LDAP.
+		-Fix deleteGroup, deleteUser, groupAddUser, and groupRemoveUser using
+			the error codes for a group already existing or failing to bind.
+		-Fix LDAP operations that fail without a error message being taken as
+			successful, including binding with the wrong password.
+		-Fix groupClean removing members when looking up users fails.
+		-Fix groupClean removing users that only exist in NSS when NSScheck is
+			true.
+		-UIDs and GIDs that are already in use are now refused by addUser,
+			userUIDchange, and groupGIDchange. Add the error 65, UIDexists.
+		-Use paged searches when listing users, groups, and netgroups.
+		-groupGIDchange no longer changes the group if finding the users to
+			update fails.
+		-The default for chmodValue is now u=rwX,g=rX,o= as 640 resulted in
+			home directories that could not be entered.
+		-The default for SSLversion is now whatever IO::Socket::SSL uses as tlsv1
+			only allowed TLS 1.0.
+		-The default for skeletonHome is now /usr/share/skel/ if /etc/skel/ does
+			not exist. dot.foo is renamed to .foo on FreeBSD.
+		-Environment variables in the config are no longer expanded, as that
+			broke passwords such as foo%HOME%bar.
+		-Fix groupPrimary not accepting gidNumber.
+		-Fix userUIDchange running pluginUserGIDchange instead of
+			pluginUserUIDchange.
+		-Fix userSetPass erroring if the plugin does not change the entry.
+		-Fix changing GECOS or shell and clearing descriptions when not set.
+		-Fix adding groups, users, and netgroups with names needing escaped.
+		-userDescriptionAdd no longer requires inetOrgPerson.
+		-Fix 'plupass' including backspaces in the password.
+		-'plumod', 'plgmod', and 'plngmod' now exit 249 for unknown actions.
 		-Fix 'plgmod' exiting 25 instead of 253 when no action is given.
 		-Fix 'plupass' setting the password when the two do not match. It
 			now exits 253.

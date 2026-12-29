@@ -38,14 +38,15 @@ if ( !defined($pt) ) {
 	exit( $Error::Helper::error || 255 );
 }
 
-#ask for the password
-ReadMode(4);
+#ask for the password, making sure echo is turned back on if interrupted
+$SIG{INT} = $SIG{TERM} = sub { ReadMode('restore'); print "\n"; exit 255; };
+ReadMode('noecho');
 print 'password:';
 my $pass1 = <STDIN>;
 print "\npassword:";
 my $pass2 = <STDIN>;
 print "\n";
-ReadMode(0);
+ReadMode('restore');
 
 if ( $pass1 ne $pass2 ) {
 	warn('plupass:253: The passwords are not the same');

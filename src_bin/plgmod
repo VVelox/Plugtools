@@ -52,6 +52,11 @@ if ( !defined( $opts{a} ) ) {
 	exit 253;
 }
 
+if ( !grep { $_ eq $opts{a} } qw(add description gid remove) ) {
+	warn( 'plgmod:249: Unknown action, "' . $opts{a} . '"' );
+	exit 249;
+}
+
 # All Plugtools errors are fatal and need to be caught to be able to exit using the error code.
 my $pt = eval { Plugtools->new };
 if ( !defined($pt) ) {
@@ -179,6 +184,10 @@ No action specified.
 =head2 252
 
 No description specified for the description action.
+
+=head2 249
+
+Unknown action specified.
 
 =head1 ACKNOWLEDGEMENTS
 

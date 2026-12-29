@@ -5,7 +5,7 @@ users, the `plg*` ones are for groups, and `plngmod` is for netgroups. Each has
 its own perldoc.
 
 They exit `0` on success and with the Plugtools error code otherwise. The error
-codes are listed in `perldoc Plugtools`. Codes from `250` up are from the tools
+codes are listed in `perldoc Plugtools`. Codes from `249` up are from the tools
 themselves, such as for a missing switch, and are in the perldoc of each.
 
 ## Users
@@ -116,7 +116,7 @@ plgrm -g foxes
 ### plgclean
 
 Sweep every group for `memberUid` values naming users that no longer
-exist, and remove them. `-l` prints each entry it modifies.
+exist, and remove them. With `NSScheck` on, local users count as existing. `-l` prints each entry it modifies.
 
 ```shell
 plgclean -l
