@@ -1726,6 +1726,18 @@ $t->get_ok('/jwks')->status_is(200)->json_is( '/keys' => [], 'an unprovisioned p
 	is( $leak, 0, 'storage does not persist the raw key' );
 	ok( defined $s->get( 'code', 'plaintext-secret-code' ), 'hashed key still resolves' );
 
+	# purging a client takes everything filed under it and nothing else
+	$s->put( $_,      'gone',      { client_id => 'goneapp' },  600 ) for qw(code token refresh consent);
+	$s->put( 'token', 'other',     { client_id => 'otherapp' }, 600 );
+	$s->put( 'token', 'case',      { client_id => 'GoneApp' },  600 );
+	$s->put( 'token', 'ownerless', { user      => 'bob' },      600 );
+	is( $s->purge_client('goneapp'), 4, 'purge_client reports how many it removed' );
+	is( $s->get( $_, 'gone' ), undef, "purge_client removes a $_" ) for qw(code token refresh consent);
+	ok( $s->get( 'token', $_ ), "purge_client keeps the '$_' token" ) for qw(other case ownerless);
+	is( $s->purge_client('goneapp'), 0, 'purging again removes nothing' );
+	is( $s->purge_client(undef),     0, 'purging undef removes nothing' );
+	is( $s->purge_client(''),        0, 'purging an empty client ID removes nothing' );
+
 	# backend honors absolute expiry and cleanup (tested directly, no sleeps)
 	my $b = $s->{backend};
 	$b->put( 'expkey', 'blob', time() - 1 );
@@ -3130,6 +3142,15 @@ $t->get_ok("$remember_authz&state=rem3&prompt=none")
 $t->get_ok("$remember_authz&state=rem4&prompt=consent")
 	->status_is(302)
 	->header_like( Location => qr{/sso/consent}, 'prompt=consent forces the consent screen' );
+
+# Deleting the client purges its grants, so a new client with the same ID has
+# to ask again rather than inherit the consent.
+$TEST_STORAGE->purge_client('rememberapp');
+$t->reset_session;
+$t->get_ok("$remember_authz&state=rem6")->status_is(302);
+$t->post_ok( '/sso/login', form => { user => 'alice', pass => 'correct' } )
+	->status_is(302)
+	->header_like( Location => qr{/sso/consent}, 'a purged client no longer has a remembered consent' );
 
 # A consent that was NOT remembered does not survive the session: testapp was
 # consented (without remember) many times above, yet a new session still gets

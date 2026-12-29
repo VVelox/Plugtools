@@ -785,6 +785,16 @@ sub delete {
 		return $self->redirect_to( 'oidc_show', clientId => $clientId );
 	}
 
+	# Grants go after the LDAP entry, not before: with the entry gone the SSO
+	# app issues no new ones. The client is already deleted by now, so a
+	# failure here is reported next to the success rather than instead of it.
+	if ( !eval { $self->sso_storage->purge_client($clientId); 1 } ) {
+		my $purge_error = $@;
+		$self->app->log->error("Failed to remove the SSO grants of deleted OIDC client '$clientId': $purge_error");
+		$self->flash( error =>
+				"The SSO grants of '$clientId' could not be removed. Do not reuse this client ID: $purge_error" );
+	}
+
 	$self->flash( success => "OIDC client '$clientId' deleted successfully." );
 	$self->redirect_to('oidc_index');
 } ## end sub delete

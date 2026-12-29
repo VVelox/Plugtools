@@ -233,24 +233,10 @@ sub startup {
 
 	# Shared server-side store for OIDC authorization codes and access tokens.
 	# These are redeemed by relying-party back ends (server-to-server, no
-	# browser cookie), so they cannot live in the session. Built lazily and
-	# memoized on first use; the test suite overrides this helper with an
-	# in-memory store, so the default on-disk path is never touched there.
-	my $sso_storage;
-	$self->helper(
-		sso_storage => sub {
-			return $sso_storage if $sso_storage;
-			my $ini = $pt->{ini}->{''} // {};
-			$sso_storage = App::Nisaba::WebSSO::Storage->new(
-				{
-					backend          => ( $ini->{ssoStorageBackend} // 'SQLite' ),
-					path             => $ini->{ssoStoragePath},
-					cleanup_interval => $ini->{ssoStorageCleanupInterval},
-				}
-			);
-			return $sso_storage;
-		}
-	);
+	# browser cookie), so they cannot live in the session. The test suite
+	# overrides this helper with an in-memory store, so the default on-disk
+	# path is never touched there.
+	App::Nisaba::WebUtil::install_sso_storage($self);
 
 	# Helper: resolve the OIDC issuer URL
 	$self->helper(

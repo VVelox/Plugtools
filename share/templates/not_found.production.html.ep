@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Page Not Found — Nisaba</title>
+  <link rel="stylesheet" href="/bootstrap/css/bootstrap.min.css">
+  <link rel="stylesheet" href="/css/nisaba.css">
+</head>
+<body>
+
+<div class="container mw-480px">
+  <div class="card border-danger">
+    <div class="card-header text-danger fw-bold">Page Not Found</div>
+    <div class="card-body">
+      <p class="mb-0">There is nothing at this address.</p>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>

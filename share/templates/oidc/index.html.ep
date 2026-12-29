@@ -24,7 +24,7 @@
       newest key in this set; rotation keeps the previous public keys so tokens
       issued before it keep verifying.
     </p>
-    <pre class="mb-3 small" style="max-height:200px;overflow:auto;font-size:0.75rem"><%= $provider_jwks %></pre>
+    <pre class="mb-3 small provider-jwks"><%= $provider_jwks %></pre>
     % } else {
     <div class="alert alert-warning py-2 mb-3">
       No provider signing key. RS256 ID tokens cannot be issued until one
@@ -94,13 +94,5 @@
   </table>
 </div>
 % }
-
-<style>
-  th.sortable { cursor: pointer; user-select: none; }
-  th.sortable:hover { background-color: rgba(255,255,255,.05); }
-  .sort-icon::after { content: ' \2195'; opacity: .35; font-size: .75em; }
-  th.sort-asc  .sort-icon::after { content: ' \2191'; opacity: 1; }
-  th.sort-desc .sort-icon::after { content: ' \2193'; opacity: 1; }
-</style>
 
 <script src="/js/table-sort.js"></script>

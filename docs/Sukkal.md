@@ -92,6 +92,12 @@ the worker processes agree, makes codes and refresh tokens atomically
 single-use, and keeps grants alive across restarts. Expired grants are
 swept opportunistically every `ssoStorageCleanupInterval` seconds.
 
+When a client is struck from the rolls in the admin app, its codes, tokens,
+and remembered consents are struck from the store with it, so a later client
+given the same ID inherits nothing. The admin app opens the store itself to do
+this, so run both on the same host, with the same config and user. A client
+removed straight from LDAP leaves its grants behind.
+
 The seal is the provider's own: one RSA key, minted with the first
 registration, signing every RS256 token and published at `/jwks`. Not
 one key per client — every relying party checks against that same

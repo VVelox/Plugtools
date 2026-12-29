@@ -22,7 +22,7 @@
         <table class="table table-sm mb-0">
           <tbody>
             <tr>
-              <th class="ps-3" style="width:35%">Name</th>
+              <th class="ps-3 w-35">Name</th>
               <td colspan="2"><%= $entry->get_value('cn') %></td>
             </tr>
             <tr>
@@ -112,7 +112,7 @@
 </div>
 
 <!-- Danger zone -->
-<div class="card border-danger mt-4" style="max-width:400px">
+<div class="card border-danger mt-4 mw-400px">
   <div class="card-header text-danger"><strong>Danger Zone</strong></div>
   <div class="card-body">
     <form method="post" action="/netgroups/<%= $groupname %>/delete"
@@ -132,7 +132,7 @@
       <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
     </div>
     <div class="modal-body">
-<pre class="mb-0" style="font-size:0.78rem">dn: <%= $entry->dn %>
+<pre class="mb-0 fs-78">dn: <%= $entry->dn %>
 % for my $attr ($entry->attributes) {
 % for my $val ($entry->get_value($attr)) {
 % if ($sensitive{lc($attr)}) {

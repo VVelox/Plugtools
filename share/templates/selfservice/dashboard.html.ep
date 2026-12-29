@@ -134,7 +134,7 @@
     <table class="table table-sm mb-3">
       <tbody>
         <tr>
-          <th style="width:40%">Status</th>
+          <th class="w-40">Status</th>
           <td>
             % if (defined $info->{totpStatus}) {
             <%= $info->{totpStatus} %>
@@ -188,13 +188,13 @@
       % if ($totp_qr_b64) {
       <p class="text-secondary small mb-2">Scan this QR code with your authenticator app:</p>
       <img src="data:image/png;base64,<%= $totp_qr_b64 %>"
-           alt="TOTP QR Code" class="mb-2 d-block" style="max-width:200px">
+           alt="TOTP QR Code" class="mb-2 d-block mw-200px">
       % }
       % if ($totp_uri) {
       <details class="mb-3">
-        <summary class="text-secondary small" style="cursor:pointer">Show setup URL</summary>
+        <summary class="text-secondary small cursor-pointer">Show setup URL</summary>
         <div class="mt-2">
-          <code class="text-break small d-block p-2 bg-dark rounded" style="word-break:break-all"><%= $totp_uri %></code>
+          <code class="text-break small d-block p-2 bg-dark rounded"><%= $totp_uri %></code>
           <div class="form-text">Copy this URL into your authenticator app if you cannot scan the QR code.</div>
         </div>
       </details>
@@ -203,9 +203,9 @@
       <form method="post" action="<%= url_for('totp_verify') %>">
         <%= csrf_field %>
         <div class="d-flex gap-2">
-          <input type="text" class="form-control form-control-sm" name="code"
+          <input type="text" class="form-control form-control-sm w-9rem" name="code"
                  pattern="\d{6}" maxlength="6" required autocomplete="one-time-code"
-                 placeholder="6-digit code" style="width:9rem">
+                 placeholder="6-digit code">
           <button type="submit" class="btn btn-success btn-sm">Verify &amp; Activate</button>
         </div>
       </form>
@@ -248,7 +248,7 @@
       <li class="list-group-item bg-transparent border-secondary d-flex justify-content-between align-items-start gap-2">
         <div class="flex-grow-1">
           <div class="small fw-semibold"><%= $cred->{nickname} || 'Unnamed passkey' %></div>
-          <div class="text-secondary" style="font-size:.75rem">
+          <div class="text-secondary fs-75">
             % my $tr = join(', ', @{$cred->{transports} // []});
             <%= $tr || 'unknown transport' %> &middot;
             registered <%= $cred->{createdDate} || 'unknown' %>

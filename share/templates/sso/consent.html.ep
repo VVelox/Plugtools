@@ -6,7 +6,7 @@
 
     % if ($logo_uri) {
     <img src="<%= $logo_uri %>" alt="<%= $client_name %>"
-         style="max-height:64px; max-width:200px;" class="mb-3">
+         class="mb-3 client-logo">
     % }
 
     <p class="mb-1">

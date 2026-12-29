@@ -24,7 +24,7 @@
         <table class="table table-sm mb-0">
           <tbody>
             <tr>
-              <th class="ps-3" style="width:20%">Username</th>
+              <th class="ps-3 w-20">Username</th>
               <td><%= $entry->get_value('uid') %></td>
               <td></td>
             </tr>
@@ -138,9 +138,9 @@
             % ) {
             % my ($sattr, $slabel, $smodal) = @{$sf};
             <tr>
-              <th class="ps-3" style="width:20%"><%= $slabel %></th>
+              <th class="ps-3 w-20"><%= $slabel %></th>
               <td><%= $entry->get_value($sattr) // '' %></td>
-              <td class="text-end pe-3" style="width:1%">
+              <td class="text-end pe-3 w-min">
                 <button class="btn btn-sm btn-outline-secondary py-0"
                         data-bs-toggle="modal" data-bs-target="#<%= $smodal %>">&#9998;</button>
               </td>
@@ -226,7 +226,7 @@
           % my $key_display = length($key) > 60 ? substr($key, 0, 60) . '…' : $key;
           <li class="list-group-item px-3 py-2">
             <div class="d-flex justify-content-between align-items-start gap-2">
-              <code class="text-break small" style="word-break:break-all"><%= $key %></code>
+              <code class="text-break small"><%= $key %></code>
               <form method="post" action="/users/<%= $username %>" class="flex-shrink-0"
                     data-confirm="Remove this SSH public key?">
                 <%= csrf_field %>
@@ -278,13 +278,13 @@
         <table class="table table-sm mb-0">
           <tbody>
             <tr>
-              <th class="ps-3" style="width:30%">Status</th>
+              <th class="ps-3 w-30">Status</th>
               <td>
                 <form method="post" action="/users/<%= $username %>"
                       class="d-flex gap-2 align-items-center">
                   <%= csrf_field %>
                   <input type="hidden" name="action" value="totp_status">
-                  <select name="status" class="form-select form-select-sm" style="width:auto">
+                  <select name="status" class="form-select form-select-sm w-auto">
                     % for my $s (qw(none pending active disabled bypassed)) {
                     <option value="<%= $s %>"
                       <%= (($totp_info->{totpStatus}//'') eq $s) ? 'selected' : '' %>><%= $s %></option>
@@ -301,7 +301,7 @@
                       class="d-flex gap-2 align-items-center">
                   <%= csrf_field %>
                   <input type="hidden" name="action" value="totp_algorithm">
-                  <select name="algorithm" class="form-select form-select-sm" style="width:auto">
+                  <select name="algorithm" class="form-select form-select-sm w-auto">
                     % for my $a (qw(SHA1 SHA256 SHA512)) {
                     <option value="<%= $a %>"
                       <%= (($totp_info->{totpAlgorithm}//'SHA1') eq $a) ? 'selected' : '' %>><%= $a %></option>
@@ -318,8 +318,7 @@
                       class="d-flex gap-2 align-items-center">
                   <%= csrf_field %>
                   <input type="hidden" name="action" value="totp_period">
-                  <input type="number" name="period" class="form-control form-control-sm"
-                         style="width:6rem" min="1" required
+                  <input type="number" name="period" class="form-control form-control-sm w-6rem" min="1" required
                          value="<%= $totp_info->{totpPeriod} // 30 %>">
                   <button type="submit" class="btn btn-sm btn-outline-primary py-0">Set</button>
                 </form>
@@ -332,7 +331,7 @@
                       class="d-flex gap-2 align-items-center">
                   <%= csrf_field %>
                   <input type="hidden" name="action" value="totp_digits">
-                  <select name="digits" class="form-select form-select-sm" style="width:auto">
+                  <select name="digits" class="form-select form-select-sm w-auto">
                     % for my $d (6, 8) {
                     <option value="<%= $d %>"
                       <%= (($totp_info->{totpDigits}//6) == $d) ? 'selected' : '' %>><%= $d %></option>
@@ -419,7 +418,7 @@
             <div class="d-flex justify-content-between align-items-start gap-2">
               <div class="flex-grow-1">
                 <div class="small fw-semibold"><%= $cred->{nickname} || 'Unnamed passkey' %></div>
-                <div class="text-muted" style="font-size:.75rem">
+                <div class="text-muted fs-75">
                   % my $tr = join(', ', @{$cred->{transports} // []});
                   <%= $tr || 'unknown transport' %> &middot;
                   registered <%= $cred->{createdDate} || 'unknown' %>
@@ -427,7 +426,7 @@
                   &middot; last used <%= $cred->{lastUsedDate} %>
                   % }
                 </div>
-                <div class="text-muted" style="font-size:.72rem">
+                <div class="text-muted fs-72">
                   ID: <code class="text-break"><%= substr($cred->{credentialId}, 0, 32) %>…</code>
                 </div>
               </div>
@@ -1136,7 +1135,7 @@
         <table class="table table-sm table-hover mb-0" id="group-add-table">
           <thead>
             <tr>
-              <th style="width:1%" class="ps-3">
+              <th class="ps-3 w-min">
                 <input type="checkbox" id="group-add-all" title="Select all">
               </th>
               <th>Group</th>
@@ -1146,7 +1145,7 @@
           <tbody>
             % for my $g (@{$nonmember_groups}) {
             % my $gname = $g->get_value('cn');
-            <tr style="cursor:pointer">
+            <tr class="cursor-pointer">
               <td class="ps-3">
                 <input type="checkbox" name="group" value="<%= $gname %>">
               </td>
@@ -1175,7 +1174,7 @@
       <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
     </div>
     <div class="modal-body">
-<pre class="mb-0" style="font-size:0.78rem">dn: <%= $entry->dn %>
+<pre class="mb-0 fs-78">dn: <%= $entry->dn %>
 % for my $attr ($entry->attributes) {
 % for my $val ($entry->get_value($attr)) {
 % if ($sensitive{lc($attr)}) {

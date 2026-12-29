@@ -110,6 +110,9 @@ rotated from the client list, and on rotation the old public keys (up to
 two) stay published at the JWKS endpoint so already-issued tokens keep
 verifying through the overlap.
 
+Deleting a client also removes its outstanding codes, tokens, and
+remembered consents from the SSO's grant store.
+
 A secret stored in the clear by an older version is flagged on the client
 page, with a control to convert it in place — the relying party keeps the
 secret it already has.

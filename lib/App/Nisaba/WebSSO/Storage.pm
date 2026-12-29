@@ -26,6 +26,9 @@ App::Nisaba::WebSSO::Storage - shared server-side store for OIDC grants
     my $token_data = $store->get( 'token', $access_token );
     $store->delete( 'token', $access_token );
 
+    # Everything belonging to a client that has been deleted
+    $store->purge_client('myapp');
+
 =head1 DESCRIPTION
 
 OIDC authorization codes and access tokens are presented to the token and
@@ -48,6 +51,9 @@ as its SHA-256 hex digest, never in the clear. A leak of the store does not
 yield usable bearer tokens.
 
 =item * B<Serialization> - grant data (a hashref) is JSON encoded.
+
+=item * B<Client tagging> - a grant whose data has a C<client_id> is filed under
+that client, so L</purge_client> can find it despite the hashed keys.
 
 =item * B<Expiry> - a TTL is converted to an absolute expiry handed to the
 backend. Note this is a garbage-collection backstop: the protocol-level
@@ -118,15 +124,16 @@ sub _key {
     $store->put( $kind, $key, \%data, $ttl );
 
 Stores C<\%data> under C<$kind>/C<$key>. C<$ttl> is a lifetime in seconds
-(undef or 0 means no expiry). Triggers an opportunistic, throttled expiry
-sweep.
+(undef or 0 means no expiry). Include a C<client_id> in the data of anything
+that should go when the client does; see L</purge_client>. Triggers an
+opportunistic, throttled expiry sweep.
 
 =cut
 
 sub put {
 	my ( $self, $kind, $key, $data, $ttl ) = @_;
 	my $expires_at = ( defined $ttl && $ttl ne '' && $ttl > 0 ) ? ( time() + $ttl ) : undef;
-	$self->{backend}->put( $self->_key( $kind, $key ), encode_json($data), $expires_at );
+	$self->{backend}->put( $self->_key( $kind, $key ), encode_json($data), $expires_at, $data->{client_id} );
 	$self->_maybe_cleanup;
 	return 1;
 }
@@ -175,6 +182,26 @@ sub delete {
 	my ( $self, $kind, $key ) = @_;
 	$self->{backend}->delete( $self->_key( $kind, $key ) );
 	return 1;
+}
+
+=head2 purge_client
+
+    my $removed = $store->purge_client($client_id);
+
+Removes everything stored for a client: authorization codes, access and
+refresh tokens, and remembered consents. Returns the number removed. An undef
+or empty C<$client_id> removes nothing.
+
+Call it when a client is deleted, so that a later client with the same ID does
+not inherit any of it. Replay and revocation tombstones hold no C<client_id>
+and are left to expire; they grant nothing.
+
+=cut
+
+sub purge_client {
+	my ( $self, $client_id ) = @_;
+	return 0 unless defined $client_id && $client_id ne '';
+	return $self->{backend}->delete_client($client_id);
 }
 
 =head2 cleanup

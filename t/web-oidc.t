@@ -8,7 +8,8 @@ use NisabaWebTest;
 use Test::More;
 use Mojo::Util ();
 use Test::Mojo;
-use App::Nisaba::WebUtil ();
+use App::Nisaba::WebUtil         ();
+use App::Nisaba::WebSSO::Storage ();
 
 eval { require App::Nisaba::Web };
 plan skip_all => "App::Nisaba::Web failed to load: $@" if $@;
@@ -498,10 +499,37 @@ $t->get_ok('/oidc/testclient')
 
 # ── delete ────────────────────────────────────────────────────────────────────
 
+my $storage = App::Nisaba::WebSSO::Storage->new( { backend => 'SQLite', path => ':memory:' } );
+$t->app->helper( sso_storage => sub { $storage } );
+$storage->put( 'token', 'doomed', { client_id => 'testclient' },  600 );
+$storage->put( 'token', 'kept',   { client_id => 'otherclient' }, 600 );
+
 @deleted = ();
 $t->post_ok('/oidc/testclient/delete')
 	->status_is(302)
 	->header_like( Location => qr{/oidc$}, 'delete redirects to the client index' );
 is_deeply( \@deleted, ['testclient'], 'deleteOIDCClient called for the right client' );
+
+is( $storage->get( 'token', 'doomed' ), undef, 'deleting a client removes its grants' );
+ok( $storage->get( 'token', 'kept' ), 'and leaves those of other clients alone' );
+
+# Nothing may be purged for a client that is still registered.
+$storage->put( 'token', 'still-registered', { client_id => 'testclient' }, 600 );
+_install_stubs( $t->app, deleteOIDCClient => sub { die "directory down\n" } );
+$t->post_ok('/oidc/testclient/delete')
+	->status_is(302)
+	->header_like( Location => qr{/oidc/testclient$}, 'a failed delete returns to the client' );
+ok( $storage->get( 'token', 'still-registered' ), 'a failed delete keeps the grants' );
+
+# The client is gone by the time the purge runs, so a failure there is
+# reported alongside the success.
+_install_stubs( $t->app, getOIDCClients => sub { [] } );
+$t->app->helper( sso_storage => sub { die "store unavailable\n" } );
+$t->app->log->level('fatal');
+$t->post_ok('/oidc/testclient/delete')->status_is(302)->header_like( Location => qr{/oidc$} );
+$t->get_ok('/oidc')
+	->status_is(200)
+	->content_like( qr/deleted successfully/,                     'a failed purge still reports the delete' )
+	->content_like( qr/could not be removed.*store unavailable/s, 'and says the grants remain' );
 
 done_testing();

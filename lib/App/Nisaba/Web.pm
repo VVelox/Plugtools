@@ -13,6 +13,10 @@ sub startup {
 	# with the other Nisaba web apps.
 	App::Nisaba::WebUtil::install_common_startup( $self, app_description => 'App::Nisaba::Web (admin portal)' );
 
+	# The SSO app's grant store, so deleting an OIDC client can take its
+	# outstanding grants with it.
+	App::Nisaba::WebUtil::install_sso_storage($self);
+
 	my $r = $self->routes;
 
 	# Public routes (no auth required)

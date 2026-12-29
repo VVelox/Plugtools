@@ -6,11 +6,7 @@
   <meta name="csrf-token" content="<%= csrf_token %>">
   <title><%= title %> — Nisaba SSO</title>
   <link rel="stylesheet" href="/bootstrap/css/bootstrap.min.css">
-  <style>
-    body { padding-top: 56px; font-size: 0.9rem; }
-    .navbar-brand { color: #dc3545 !important; font-weight: 700; letter-spacing: 2px; font-size: 1.1rem; }
-    .form-label { font-size: 0.78rem; color: #adb5bd; margin-bottom: 2px; }
-  </style>
+  <link rel="stylesheet" href="/css/nisaba.css">
 </head>
 <body>
 
@@ -20,7 +16,7 @@
   </div>
 </nav>
 
-<div class="container mt-4" style="max-width: 480px;">
+<div class="container mt-4 mw-480px">
 
   % if (my $err = flash('error')) {
   <div class="alert alert-danger alert-dismissible fade show" role="alert">

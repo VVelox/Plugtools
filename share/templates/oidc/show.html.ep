@@ -118,7 +118,7 @@
         <table class="table table-sm mb-0">
           <tbody>
             <tr>
-              <th class="ps-3" style="width:40%">Client ID</th>
+              <th class="ps-3 w-40">Client ID</th>
               <td>
                 <code><%= $entry->get_value('oidcClientId') %></code>
                 <button class="btn btn-sm btn-link py-0 px-1 oidc-copy-btn"
@@ -209,7 +209,7 @@
           <tbody>
             % for my $uf (@uri_fields) {
             <tr>
-              <th class="ps-3" style="width:40%"><%= $uf->[2] %></th>
+              <th class="ps-3 w-40"><%= $uf->[2] %></th>
               <td>
                 % my $uv = $entry->get_value($uf->[1]) // '';
                 % if ($uv) {
@@ -241,7 +241,7 @@
         <ul class="list-group list-group-flush mb-3">
           % for my $v (sort @vals) {
           <li class="list-group-item d-flex justify-content-between align-items-center px-0">
-            <code style="font-size:0.8rem"><%= $v %></code>
+            <code class="fs-80"><%= $v %></code>
             <form method="post" action="/oidc/<%= $clientId %>"
                   data-confirm="<%= $ms->[5] %>">
               <%= csrf_field %>
@@ -370,7 +370,7 @@
           <tbody>
             % for my $cf (@crypto_fields) {
             <tr>
-              <th class="ps-3" style="width:55%"><%= $cf->[2] %></th>
+              <th class="ps-3 w-55"><%= $cf->[2] %></th>
               <td>
                 % my $cv = $entry->get_value($cf->[1]) // '';
                 % if ($cv ne '') {
@@ -411,7 +411,7 @@
           <tbody>
             % for my $mf (@meta_fields) {
             <tr>
-              <th class="ps-3" style="width:45%"><%= $mf->[2] %></th>
+              <th class="ps-3 w-45"><%= $mf->[2] %></th>
               <td>
                 % my $mv = $entry->get_value($mf->[1]) // '';
                 % if ($mv ne '') {
@@ -435,7 +435,7 @@
 </div>
 
 <!-- ═══ Danger Zone ═══ -->
-<div class="card border-danger mt-4" style="max-width:400px">
+<div class="card border-danger mt-4 mw-400px">
   <div class="card-header text-danger"><strong>Danger Zone</strong></div>
   <div class="card-body">
     <form method="post" action="/oidc/<%= $clientId %>/delete"
@@ -459,7 +459,7 @@
       <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
     </div>
     <div class="modal-body">
-<pre class="mb-0" style="font-size:0.78rem">dn: <%= $entry->dn %>
+<pre class="mb-0 fs-78">dn: <%= $entry->dn %>
 % for my $attr ($entry->attributes) {
 % for my $val ($entry->get_value($attr)) {
 % if ($sensitive{lc($attr)}) {

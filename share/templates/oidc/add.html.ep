@@ -8,7 +8,7 @@
   </ol>
 </nav>
 
-<div class="card" style="max-width:650px">
+<div class="card mw-650px">
   <div class="card-header"><strong>Register OIDC Client</strong></div>
   <div class="card-body">
     <form method="post" action="/oidc">

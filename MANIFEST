@@ -48,6 +48,7 @@ schemas/totp-schema.ldif
 schemas/totp.schema
 share/public/bootstrap/css/bootstrap.min.css
 share/public/bootstrap/js/bootstrap.bundle.min.js
+share/public/css/nisaba.css
 share/public/js/confirm.js
 share/public/js/passkey.js
 share/public/js/show-pages.js
@@ -55,6 +56,7 @@ share/public/js/table-sort.js
 share/public/js/tooltips.js
 share/templates/admin/login.html.ep
 share/templates/admin/totp_challenge.html.ep
+share/templates/exception.production.html.ep
 share/templates/groups/add.html.ep
 share/templates/groups/index.html.ep
 share/templates/groups/show.html.ep
@@ -64,6 +66,7 @@ share/templates/layouts/sso.html.ep
 share/templates/netgroups/add.html.ep
 share/templates/netgroups/index.html.ep
 share/templates/netgroups/show.html.ep
+share/templates/not_found.production.html.ep
 share/templates/oidc/add.html.ep
 share/templates/oidc/index.html.ep
 share/templates/oidc/show.html.ep

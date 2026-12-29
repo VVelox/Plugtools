@@ -8,7 +8,7 @@
   </ol>
 </nav>
 
-<div class="card" style="max-width:640px">
+<div class="card mw-640px">
   <div class="card-header"><strong>Add User</strong></div>
   <div class="card-body">
     <form method="post" action="/users">

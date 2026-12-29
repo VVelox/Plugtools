@@ -807,7 +807,7 @@ sub consent {
 		my $ttl = $self->pt->{ini}->{''}->{ssoConsentLifetime} // 0;
 		$self->sso_storage->put(
 			'consent', $key,
-			{ scopes => join( ' ', sort keys %all ), granted_at => time() },
+			{ client_id => $authz->{client_id}, scopes => join( ' ', sort keys %all ), granted_at => time() },
 			( $ttl && $ttl > 0 ) ? $ttl : undef,
 		);
 	} ## end if ( $self->param('remember') )

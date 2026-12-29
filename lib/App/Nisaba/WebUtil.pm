@@ -593,9 +593,10 @@ over HTTPS, so a plain-HTTP development instance does not pin itself.
 Scripts load only from this origin, so an injected C<< <script> >> block or
 C<onclick> attribute does not run. That goes for the templates as well: page
 scripts belong in F<share/public/js>, with any values they need passed in
-C<data-*> attributes. Mojolicious' development error page has inline scripts of
-its own, so parts of it do not work. Styles still allow C<'unsafe-inline'>, as
-the templates use both C<< <style> >> blocks and C<style> attributes.
+C<data-*> attributes. Styles follow the same rule: no
+C<< <style> >> blocks or C<style> attributes, only classes from Bootstrap or
+F<share/public/css/nisaba.css>. Mojolicious' development error page has inline
+scripts and styles of its own, so parts of it do not work.
 
 =cut
 
@@ -605,7 +606,7 @@ sub install_security_headers {
 	my $csp = join '; ',
 		q{default-src 'self'},
 		q{script-src 'self'},
-		q{style-src 'self' 'unsafe-inline'},
+		q{style-src 'self'},
 		# Client logo URIs are arbitrary https images, and the TOTP enrolment QR
 		# code is a data: URI.
 		q{img-src 'self' data: https:},
@@ -634,6 +635,47 @@ sub install_security_headers {
 
 	return 1;
 } ## end sub install_security_headers
+
+=head2 install_sso_storage
+
+    App::Nisaba::WebUtil::install_sso_storage($app);
+
+    $c->sso_storage->purge_client($client_id);
+
+Adds an C<sso_storage> helper returning the L<App::Nisaba::WebSSO::Storage>
+grant store, configured from C<ssoStorageBackend>, C<ssoStoragePath> and
+C<ssoStorageCleanupInterval>. The store is opened on first use and kept.
+
+The SSO app keeps its grants in it. The admin app uses it to remove a deleted
+client's grants, so both must run on the same host with the same config and as
+a user that can write to the store.
+
+=cut
+
+sub install_sso_storage {
+	my ($app) = @_;
+
+	require App::Nisaba::WebSSO::Storage;
+
+	my $sso_storage;
+	$app->helper(
+		sso_storage => sub {
+			my ($c) = @_;
+			return $sso_storage if $sso_storage;
+			my $ini = $c->pt->{ini}->{''} // {};
+			$sso_storage = App::Nisaba::WebSSO::Storage->new(
+				{
+					backend          => ( $ini->{ssoStorageBackend} // 'SQLite' ),
+					path             => $ini->{ssoStoragePath},
+					cleanup_interval => $ini->{ssoStorageCleanupInterval},
+				}
+			);
+			return $sso_storage;
+		}
+	);
+
+	return 1;
+} ## end sub install_sso_storage
 
 =head2 install_rate_limiter
 

@@ -17,8 +17,9 @@ are shared across all prefork worker processes and survive restarts.
 
 This is a dumb key/blob/expiry store: it knows nothing about OIDC. Keys are
 already namespaced and hashed by the facade; values are opaque serialized
-blobs. The backend is responsible only for persistence, atomic one-time
-consumption, expiry filtering, and bulk cleanup.
+blobs, optionally tagged with the client they belong to. The backend is
+responsible only for persistence, atomic one-time consumption, expiry
+filtering, bulk cleanup, and removing everything tagged with a client.
 
 The default database path is F</var/db/nisaba/websso.sqlite>. The parent
 directory is created (mode 0700) if missing and the database file is
@@ -72,27 +73,30 @@ sub _init_schema {
 		CREATE TABLE IF NOT EXISTS oidc_store (
 			skey       TEXT PRIMARY KEY,
 			sval       TEXT NOT NULL,
-			expires_at INTEGER
+			expires_at INTEGER,
+			client_id  TEXT
 		)
 	}
 	);
 	$self->{dbh}->do('CREATE INDEX IF NOT EXISTS oidc_store_exp ON oidc_store (expires_at)');
+	$self->{dbh}->do('CREATE INDEX IF NOT EXISTS oidc_store_client ON oidc_store (client_id)');
 	return 1;
 } ## end sub _init_schema
 
 =head2 put
 
-    $backend->put($key, $value, $expires_at);
+    $backend->put($key, $value, $expires_at, $client_id);
 
 Stores (or replaces) a value. C<$expires_at> is an absolute epoch time, or
-undef for no expiry.
+undef for no expiry. C<$client_id> is the client the value belongs to, or
+undef when it belongs to none.
 
 =cut
 
 sub put {
-	my ( $self, $key, $value, $expires_at ) = @_;
-	$self->{dbh}->do( 'INSERT OR REPLACE INTO oidc_store (skey, sval, expires_at) VALUES (?, ?, ?)',
-		undef, $key, $value, $expires_at, );
+	my ( $self, $key, $value, $expires_at, $client_id ) = @_;
+	$self->{dbh}->do( 'INSERT OR REPLACE INTO oidc_store (skey, sval, expires_at, client_id) VALUES (?, ?, ?, ?)',
+		undef, $key, $value, $expires_at, $client_id, );
 	return 1;
 }
 
@@ -164,6 +168,20 @@ sub delete {
 	my ( $self, $key ) = @_;
 	$self->{dbh}->do( 'DELETE FROM oidc_store WHERE skey = ?', undef, $key );
 	return 1;
+}
+
+=head2 delete_client
+
+    my $removed = $backend->delete_client($client_id);
+
+Deletes every row stored for C<$client_id> and returns the number removed.
+
+=cut
+
+sub delete_client {
+	my ( $self, $client_id ) = @_;
+	my $removed = $self->{dbh}->do( 'DELETE FROM oidc_store WHERE client_id = ?', undef, $client_id );
+	return $removed + 0;
 }
 
 =head2 cleanup
