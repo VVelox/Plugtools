@@ -1,5 +1,26 @@
 Revision history for Plugtools
 
+2.0.0	2026-12-29
+		-BREAKING: All errors are now fatal and need to be caught via eval.
+		-BREAKING: Now require Error::Helper 3.0.0.
+		-No longer require Sys::User::UIDhelper, Sys::Group::GIDhelper,
+			Net::LDAP::posixAccount, or Net::LDAP::posixGroup.
+		-new may now be used by subclasses.
+		-Add netgroup support and 'plngmod'.
+		-Add inetOrgPerson support.
+		-Add getUsers, getGroups, userHomeChange, userHasPassword,
+			userRemovePassword, userCNadd, userCNremove, and
+			groupDescriptionChange.
+		-Add the config values NSScheck and netgroupbase.
+		-Add 'home' to 'plumod' and 'description' to 'plgmod'.
+		-Fix 'plgmod -a remove' adding the user instead.
+		-Fix 'plumod -a uid' changing the GID instead.
+		-Fix 'pluadd' ignoring -S and -l.
+		-Fix 'plgmod' not accepting -U.
+		-Fix 'plgmod' exiting 25 instead of 253 when no action is given.
+		-Fix 'plupass' setting the password when the two do not match. It
+			now exits 253.
+
 1.3.0	2010-09-25/02:20
 		-userChangeShell added.
 		-Cleaned up 'plumod'.

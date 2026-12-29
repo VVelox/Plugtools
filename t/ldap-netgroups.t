@@ -2,23 +2,23 @@
 use strict;
 use warnings;
 
-# Tests App::Nisaba's netgroup (nisNetgroup) CRUD against a real (in-memory)
-# LDAP server via Net::LDAP::Server::Test. See t/lib/NisabaLDAPTest.pm for
+# Tests Plugtools's netgroup (nisNetgroup) CRUD against a real (in-memory)
+# LDAP server via Net::LDAP::Server::Test. See t/lib/PlugtoolsLDAPTest.pm for
 # the harness details.
 
 use Test::More;
 use File::Basename ();
 use File::Spec;
 use lib File::Spec->catdir( File::Basename::dirname(__FILE__), 'lib' );
-use NisabaLDAPTest;
+use PlugtoolsLDAPTest;
 
-my ( $env, $skip ) = NisabaLDAPTest::setup();
+my ( $env, $skip ) = PlugtoolsLDAPTest::setup();
 plan skip_all => $skip if $skip;
 
 my $pt = $env->{pt};
-sub pt_try { return NisabaLDAPTest::pt_try( $pt, @_ ) }
+sub pt_try { return PlugtoolsLDAPTest::pt_try( $pt, @_ ) }
 
-END { NisabaLDAPTest::teardown($env) }
+END { PlugtoolsLDAPTest::teardown($env) }
 
 alarm(120);
 local $SIG{ALRM} = sub { die "test watchdog expired — LDAP server wedged?\n" };

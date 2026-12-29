@@ -1,19 +1,20 @@
-# Usage — the CLI tools
+# Usage
 
-Nine small tools, one action apiece, all reading the same
-[nisabarc](configuration.md). The `plu*` tools tend users, the `plg*`
-tools tend groups, and `plngmod` tends netgroups — names carried over
-from the dist's former life as Plugtools. Each exits `0` on success and
-with the App::Nisaba error code otherwise; each has its own perldoc.
+All of the tools read [plugtoolsrc](configuration.md). The `plu*` ones are for
+users, the `plg*` ones are for groups, and `plngmod` is for netgroups. Each has
+its own perldoc.
+
+They exit `0` on success and with the Plugtools error code otherwise. The error
+codes are listed in `perldoc Plugtools`. Codes from `250` up are from the tools
+themselves, such as for a missing switch, and are in the perldoc of each.
 
 ## Users
 
 ### pluadd
 
-Inscribe a new user. With only `-u` everything else is picked for
-you... a free UID and GID at or above `UIDstart`/`GIDstart`, a primary
-group named after the user, `defaultShell`, and a home from
-`HOMEproto`.
+Add a user. With only `-u`, everything else is picked for you... a free UID
+and GID at or above `UIDstart`/`GIDstart`, a primary group named after the
+user, `defaultShell`, and a home from `HOMEproto`.
 
 ```shell
 # all defaults
@@ -63,7 +64,7 @@ plupass -u vixen
 
 ### plurm
 
-Strike a user from the tablet. By default the home directory is kept
+Remove a user. By default the home directory is kept
 (`removeHome=0`) and the primary group is removed if it is left empty
 (`removeGroup=1`); `-H` and `-G` override per run.
 
@@ -71,13 +72,15 @@ Strike a user from the tablet. By default the home directory is kept
 # remove the user, keep the home
 plurm -u vixen
 
-# remove the user and burn the home too
+# remove the user and the home
 plurm -u vixen -H 1
 ```
 
 ## Groups
 
 ### plgadd
+
+Add a group.
 
 ```shell
 # auto-allocated GID
@@ -95,7 +98,7 @@ Membership, GID, or description; `-a` picks which.
 plgmod -g foxes -a add    -u vixen
 plgmod -g foxes -a remove -u vixen
 plgmod -g foxes -a gid    -G 5001
-plgmod -g foxes -a description -c 'the den'
+plgmod -g foxes -a description -c 'all the foxes'
 ```
 
 When changing a GID, `-U 0/1` controls whether members whose primary
@@ -103,6 +106,8 @@ GID pointed at the old number are updated too (default from
 `userUpdate`).
 
 ### plgrm
+
+Remove a group.
 
 ```shell
 plgrm -g foxes
@@ -121,10 +126,10 @@ plgclean -l
 
 ### plngmod
 
-Requires `netgroupbase` to be set. Modifies or deletes `nisNetgroup`
-entries; creation is done from the admin web UI. Triples are
-`host,user,domain` — parentheses are added for you, and any field may
-be left empty to match anything.
+Requires `netgroupbase` to be set. Modifies or deletes `nisNetgroup` entries.
+Creating them is done via the `addNetgroup` method of the module. Triples are
+`host,user,domain`. The parentheses are added for you, and any field may be left
+empty to match anything.
 
 ```shell
 plngmod -g servers -a description   -c 'production servers'

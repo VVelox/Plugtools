@@ -3,7 +3,7 @@
 use strict;
 use warnings;
 use Getopt::Std;
-use App::Nisaba;
+use Plugtools;
 
 $Getopt::Std::STANDARD_HELP_VERSION = 1;
 
@@ -33,75 +33,58 @@ sub main::HELP_MESSAGE {
 		. "remove - -g, -u\n"
 		. "gid - -g, -G\n"
 		. "description - -g, -c\n" . "\n"
-		. "For more info, see the the perldocs for App::Nisaba and plgmod...\n"
+		. "For more info, see the the perldocs for Plugtools and plgmod...\n"
 		. "perldoc plgmod\n"
-		. "perldoc App::Nisaba\n";
+		. "perldoc Plugtools\n";
 } ## end sub main::HELP_MESSAGE
 
 #gets the options
 my %opts = ();
-getopts( 'g:u:a:G:c:l', \%opts );
+getopts( 'g:u:a:G:c:lU:', \%opts );
 
 if ( !defined( $opts{g} ) ) {
-	warn('plgadd:254: No group name specified');
+	warn('plgmod:254: No group name specified');
 	exit 254;
 }
 
 if ( !defined( $opts{a} ) ) {
-	warn('plgadd:253: No action specified');
-	exit 25;
+	warn('plgmod:253: No action specified');
+	exit 253;
 }
 
-my $pt = App::Nisaba->new;
-if ( $pt->error ) {
-	warn('plgmod: Failed to initialize the App::Nisaba object');
-	exit $pt->error;
+# All Plugtools errors are fatal and need to be caught to be able to exit using the error code.
+my $pt = eval { Plugtools->new };
+if ( !defined($pt) ) {
+	warn( 'plgmod: Failed to initialize the Plugtools object: ' . $@ );
+	exit( $Error::Helper::error || 255 );
 }
 
 #process add requests
 if ( $opts{a} eq 'add' ) {
-	$pt->groupAddUser(
-		{
-			user  => $opts{u},
-			group => $opts{g},
-			dump  => $opts{l},
-		}
-	);
-	if ( $pt->error ) {
-		warn('plgmod: groupAddUser errored');
-		exit $pt->error;
+	eval { $pt->groupAddUser( { user => $opts{u}, group => $opts{g}, dump => $opts{l}, } ); };
+	if ( $@ || $pt->error ) {
+		warn( 'plgmod: groupAddUser errored: ' . ( $@ || $pt->errorString ) );
+		exit( $pt->error || 255 );
 	}
-} ## end if ( $opts{a} eq 'add' )
+}
 
 #process remove requests
 if ( $opts{a} eq 'remove' ) {
-	$pt->groupRemoveUser(
-		{
-			user  => $opts{u},
-			group => $opts{g},
-			dump  => $opts{l},
-		}
-	);
-	if ( $pt->error ) {
-		warn('plgmod: groupRemoveUser errored');
-		exit $pt->error;
+	eval { $pt->groupRemoveUser( { user => $opts{u}, group => $opts{g}, dump => $opts{l}, } ); };
+	if ( $@ || $pt->error ) {
+		warn( 'plgmod: groupRemoveUser errored: ' . ( $@ || $pt->errorString ) );
+		exit( $pt->error || 255 );
 	}
-} ## end if ( $opts{a} eq 'remove' )
+}
 
 #process gid change requests
 if ( $opts{a} eq 'gid' ) {
-	$pt->groupGIDchange(
-		{
-			gid   => $opts{G},
-			group => $opts{g},
-			dump  => $opts{l},
-		}
-	);
-	if ( $pt->error ) {
-		warn('plgmod: groupGIDchange errored');
-		exit $pt->error;
+	eval { $pt->groupGIDchange( { gid => $opts{G}, group => $opts{g}, userUpdate => $opts{U}, dump => $opts{l}, } ); };
+	if ( $@ || $pt->error ) {
+		warn( 'plgmod: groupGIDchange errored: ' . ( $@ || $pt->errorString ) );
+		exit( $pt->error || 255 );
 	}
-} ## end if ( $opts{a} eq 'gid' )
+}
 
 #process description change requests
 if ( $opts{a} eq 'description' ) {
@@ -109,15 +92,10 @@ if ( $opts{a} eq 'description' ) {
 		warn('plgmod:252: No description specified (-c)');
 		exit 252;
 	}
-	$pt->groupDescriptionChange(
-		{
-			group       => $opts{g},
-			description => $opts{c},
-		}
-	);
-	if ( $pt->error ) {
-		warn('plgmod: groupDescriptionChange errored');
-		exit $pt->error;
+	eval { $pt->groupDescriptionChange( { group => $opts{g}, description => $opts{c}, } ); };
+	if ( $@ || $pt->error ) {
+		warn( 'plgmod: groupDescriptionChange errored: ' . ( $@ || $pt->errorString ) );
+		exit( $pt->error || 255 );
 	}
 } ## end if ( $opts{a} eq 'description' )
 
@@ -184,7 +162,11 @@ updated if the GID of a group is changed.
 
 =head1 EXIT CODES
 
-If the exit code is not listed below, it is what was the error code returned by App::Nisaba.
+If the exit code is not listed below, it is what was the error code returned by Plugtools.
+
+=head2 255
+
+Something failed that Plugtools has no error code for.
 
 =head2 254
 

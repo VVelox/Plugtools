@@ -3,7 +3,7 @@
 use strict;
 use warnings;
 use Getopt::Std;
-use App::Nisaba;
+use Plugtools;
 use Term::ReadKey;
 
 $Getopt::Std::STANDARD_HELP_VERSION = 1;
@@ -17,9 +17,9 @@ sub main::VERSION_MESSAGE {
 sub main::HELP_MESSAGE {
 	print "\n"
 		. "-u <user>  - The user to remove.\n" . "\n"
-		. "For more info, see the the perldocs for App::Nisaba and plupass...\n"
+		. "For more info, see the the perldocs for Plugtools and plupass...\n"
 		. "perldoc plupass\n"
-		. "perldoc App::Nisaba\n";
+		. "perldoc Plugtools\n";
 }
 
 #gets the options
@@ -27,14 +27,15 @@ my %opts = ();
 getopts( 'u:G:H:', \%opts );
 
 if ( !defined( $opts{u} ) ) {
-	warn('plgrm:254: No user name specified');
+	warn('plupass:254: No user name specified');
 	exit 254;
 }
 
-my $pt = App::Nisaba->new;
-if ( $pt->error ) {
-	warn('plupass: Failed to initialize the App::Nisaba object');
-	exit $pt->error;
+# All Plugtools errors are fatal and need to be caught to be able to exit using the error code.
+my $pt = eval { Plugtools->new };
+if ( !defined($pt) ) {
+	warn( 'plupass: Failed to initialize the Plugtools object: ' . $@ );
+	exit( $Error::Helper::error || 255 );
 }
 
 #ask for the password
@@ -48,19 +49,15 @@ ReadMode(0);
 
 if ( $pass1 ne $pass2 ) {
 	warn('plupass:253: The passwords are not the same');
+	exit 253;
 }
 
 chomp($pass1);
 
-$pt->userSetPass(
-	{
-		user => $opts{u},
-		pass => $pass1,
-	}
-);
-if ( $pt->error ) {
-	warn('plupass: Failed set the password for the user');
-	exit $pt->error;
+eval { $pt->userSetPass( { user => $opts{u}, pass => $pass1, } ); };
+if ( $@ || $pt->error ) {
+	warn( 'plupass: Failed set the password for the user: ' . ( $@ || $pt->errorString ) );
+	exit( $pt->error || 255 );
 }
 
 exit 0;
@@ -87,7 +84,11 @@ The user to update the password for.
 
 =head1 EXIT CODES
 
-If the exit code is not listed below, it is what was the error code returned by App::Nisaba.
+If the exit code is not listed below, it is what was the error code returned by Plugtools.
+
+=head2 255
+
+Something failed that Plugtools has no error code for.
 
 =head2 254
 

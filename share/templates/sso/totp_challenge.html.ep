@@ -1,2 +1,0 @@
-% title 'TOTP Verification';
-%= include 'partials/totp_challenge_card', card_class => 'mt-4', totp_post_url => url_for('sso_totp_challenge_post')->query(rid => stash('sso_rid') // '')

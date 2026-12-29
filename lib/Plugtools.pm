@@ -1,0 +1,6353 @@
+package Plugtools;
+
+use warnings;
+use strict;
+use Config::IniHash;
+use File::BaseDir qw/xdg_config_home/;
+use Net::LDAP;
+use Net::LDAP::Util qw(escape_filter_value);
+use Net::LDAP::Entry;
+use String::ShellQuote;
+use Net::LDAP::Extension::SetPassword;
+use base 'Error::Helper';
+
+=encoding utf8
+
+=head1 NAME
+
+Plugtools - LDAP and Posix
+
+=head1 VERSION
+
+Version 2.0.0
+
+=cut
+
+our $VERSION = '2.0.0';
+
+=head1 SYNOPSIS
+
+    use Plugtools;
+
+    my $pt = Plugtools->new();
+    ...
+
+=head1 METHODS
+
+=head2 new
+
+Initiate Plugtools.
+
+Only one arguement is accepted and that is a hash.
+
+=head3 args hash
+
+At this time, none of these values are required.
+
+=head4 config
+
+This specifies a config file to read other than the default, '~/.config/plugtoolsrc'.
+
+    #initilize it and read the default config
+    my $pt=Plugtools->new();
+
+    #initilize it and read '/some/config'
+    my $pt=Plugtools->new({ config=>'/some/config' });
+
+All errors are fatal, so this and the other methods will die upon error. The error
+code of the last error is available via the error method, or via $Error::Helper::error
+if new is what failed.
+
+    my $pt=eval{ Plugtools->new };
+    if(!defined($pt)){
+        print 'Failed with error code '.$Error::Helper::error.': '.$@;
+    }
+
+=cut
+
+sub new {
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	my $self = {
+		perror        => undef,
+		error         => undef,
+		errorLine     => undef,
+		errorFilename => undef,
+		errorString   => '',
+		errorExtra    => {
+			all_errors_fatal => 1,
+			flags            => {
+				1  => 'readConfigFailed',
+				2  => 'missingRequired',
+				3  => 'noFreeUID',
+				4  => 'noFreeGID',
+				5  => 'noUser',
+				6  => 'noGroup',
+				7  => 'UIDnotNumeric',
+				8  => 'GIDnotNumeric',
+				9  => 'userExists',
+				10 => 'groupExists',
+				11 => 'ldapConnectFailed',
+				12 => 'posixGroupFailed',
+				13 => 'ldapBindFailed',
+				14 => 'groupNotFound',
+				15 => 'groupNotInLDAP',
+				16 => 'groupDeleteFailed',
+				17 => 'userNotFound',
+				18 => 'userNotInLDAP',
+				19 => 'addEntryFailed',
+				20 => 'GIDexists',
+				21 => 'createHomeFailed',
+				22 => 'skelCopyFailed',
+				23 => 'chownFailed',
+				24 => 'chmodFailed',
+				25 => 'removeMemberFailed',
+				26 => 'removeHomeFailed',
+				27 => 'fetchGroupsFailed',
+				28 => 'noGID',
+				29 => 'updateGIDfailed',
+				30 => 'noUID',
+				31 => 'updateUIDfailed',
+				32 => 'fetchUserFailed',
+				33 => 'noGECOS',
+				34 => 'updateFailed',
+				35 => 'noPassword',
+				36 => 'setPasswordFailed',
+				37 => 'fetchUsersFailed',
+				38 => 'noLDAP',
+				39 => 'noPluginDo',
+				40 => 'pluginConfigMissing',
+				41 => 'pluginExecFailed',
+				42 => 'noLDAPentry',
+				43 => 'entryNotLDAPEntry',
+				44 => 'ldapNotLDAP',
+				45 => 'pluginError',
+				46 => 'updateAfterPassFailed',
+				47 => 'noShell',
+				48 => 'noHome',
+				49 => 'noMail',
+				50 => 'noTelephoneNumber',
+				51 => 'noMobile',
+				52 => 'noTitle',
+				53 => 'noRoomNumber',
+				54 => 'noEmployeeNumber',
+				55 => 'noEmployeeType',
+				56 => 'noPreferredLanguage',
+				57 => 'noLabeledURI',
+				58 => 'noSN',
+				59 => 'noGivenName',
+				60 => 'noDescription',
+				61 => 'noPostalAddress',
+				62 => 'noHomePostalAddress',
+				63 => 'noDisplayName',
+				64 => 'alreadyInetOrgPerson',
+				66 => 'netgroupbaseNotConfigured',
+				67 => 'noNetgroupName',
+				68 => 'noTripleSpecified',
+				69 => 'noMemberSpecified',
+				70 => 'noCN',
+				71 => 'lastCN',
+			},
+			fatal_flags      => {},
+			perror_not_fatal => 0,
+		},
+	};
+
+	# two args as this is subclassed by App::Nisaba
+	bless $self, $_[0];
+
+	$self->readConfig( $args{config} );
+
+	return $self;
+} ## end sub new
+
+# --------------------------------------------------------------------------- #
+# Private NSS / LDAP lookup helpers
+# --------------------------------------------------------------------------- #
+
+# Return the first GID >= $min that is not already in use.
+# Checks all posixGroup gidNumber values in LDAP, and also NSS when NSScheck
+# is active.  Returns undef if no free GID is found below 2^31.
+# Return the first UID >= $min that is not already in use.
+# Checks all posixAccount uidNumber values in LDAP, and also NSS when NSScheck
+# is active.  Returns undef if no free UID is found below 2^31.
+sub _firstFreeUID {
+	my ( $self, $ldap, $min ) = @_;
+
+	# Collect every uidNumber already present in LDAP
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{userbase},
+		filter => '(objectClass=posixAccount)',
+		attrs  => ['uidNumber'],
+	);
+	my %used;
+	while ( my $e = $mesg->shift_entry ) {
+		my $un = $e->get_value('uidNumber');
+		$used{$un} = 1 if defined $un;
+	}
+
+	# Scan upward from $min for the first gap
+	my $uid = int($min);
+	while ( $uid < 2_147_483_648 ) {
+		unless ( $used{$uid} ) {
+			my ($nss_name) = $self->_nssUserByUID($uid);
+			return $uid unless defined $nss_name;
+		}
+		$uid++;
+	}
+	return undef;
+} ## end sub _firstFreeUID
+
+sub _firstFreeGID {
+	my ( $self, $ldap, $min ) = @_;
+
+	# Collect every gidNumber already present in LDAP
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{groupbase},
+		filter => '(objectClass=posixGroup)',
+		attrs  => ['gidNumber'],
+	);
+	my %used;
+	while ( my $e = $mesg->shift_entry ) {
+		my $gn = $e->get_value('gidNumber');
+		$used{$gn} = 1 if defined $gn;
+	}
+
+	# Scan upward from $min for the first gap
+	my $gid = int($min);
+	while ( $gid < 2_147_483_648 ) {
+		unless ( $used{$gid} ) {
+			my ($nss_name) = $self->_nssGroupByGID($gid);
+			return $gid unless defined $nss_name;
+		}
+		$gid++;
+	}
+	return undef;
+} ## end sub _firstFreeGID
+
+# Return the LDAP entry for a posixGroup by name (cn), or undef.
+# Caller must already hold an active $ldap connection.
+sub _getLDAPGroupEntry {
+	my ( $self, $ldap, $group ) = @_;
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{groupbase},
+		filter => '(&(objectClass=posixGroup)(cn=' . escape_filter_value($group) . '))',
+	);
+	return undef if $mesg->{errorMessage} ne '';
+	return $mesg->pop_entry;
+}
+
+# Return the LDAP entry for a posixAccount by uid, or undef.
+# Caller must already hold an active $ldap connection.
+sub _getLDAPUserEntry {
+	my ( $self, $ldap, $user, $attrs ) = @_;
+
+	# $attrs, when given, is passed straight through as the search's attribute
+	# list. Callers only need it to ask for an operational attribute such as
+	# entryUUID, which a directory does not return unless named: the list then
+	# has to include '*' as well, or the ordinary user attributes disappear
+	# with it. Omitted, the search takes the server default and every caller
+	# that predates this behaves exactly as before.
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{userbase},
+		filter => '(uid=' . escape_filter_value($user) . ')',
+		( ( defined $attrs && ref $attrs eq 'ARRAY' && @{$attrs} ) ? ( attrs => $attrs ) : () ),
+	);
+
+	# A real search failure (server error, missing base, or a filter the
+	# directory rejects) must not be silently returned as undef and then
+	# misreported by callers as "user does not exist". Check the LDAP result
+	# code, not the diagnostic message — a failure such as noSuchObject (32)
+	# carries a non-zero code but often an empty message — so getUserEntry can
+	# tell a genuine error apart from a clean miss (a 0-result search is code 0).
+	if ( $mesg->code ) {
+		$self->{error}       = 32;
+		$self->{errorString} = 'Searching for the user "' . $user . '" failed: ' . $mesg->error;
+		return undef;
+	}
+	return $mesg->pop_entry;
+} ## end sub _getLDAPUserEntry
+
+# Wrappers around POSIX NSS lookups that honour the NSScheck config setting.
+# When NSScheck is false these are no-ops that return all-undef, preventing
+# any dependency on NSS for normal operation against an LDAP-only directory.
+
+sub _nssGroupByName {
+	my ( $self, $group ) = @_;
+	return ( undef, undef, undef, undef ) unless $self->{ini}->{''}->{NSScheck};
+	return getgrnam($group);
+}
+
+sub _nssGroupByGID {
+	my ( $self, $gid ) = @_;
+	return ( undef, undef, undef, undef ) unless $self->{ini}->{''}->{NSScheck};
+	return getgrgid($gid);
+}
+
+sub _nssUserByName {
+	my ( $self, $user ) = @_;
+	return ( undef, undef, undef, undef, undef, undef, undef, undef, undef )
+		unless $self->{ini}->{''}->{NSScheck};
+	return getpwnam($user);
+}
+
+sub _nssUserByUID {
+	my ( $self, $uid ) = @_;
+	return ( undef, undef, undef, undef, undef, undef, undef, undef, undef )
+		unless $self->{ini}->{''}->{NSScheck};
+	return getpwuid($uid);
+}
+
+=head2 addGroup
+
+=head3 args hash
+
+=head4 group
+
+This is the group name to add.
+
+=head4 gid
+
+This is the numeric ID of the group to add. If it is
+not defined, it will automatically be added.
+
+=head4 dump
+
+If this is true, call the dump method on the create Net::LDAP::Entry object.
+
+    #the most basic form
+    $pt->addGroup({
+                   group=>'someGroup',
+                   })
+
+    #do more
+    $pt->addGroup({
+                   group=>'someGroup',
+                   gid=>'4444',
+                   dump=>'1',
+                   })
+
+=cut
+
+sub addGroup {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	#error if we don't have a group name
+	if ( !defined( $args{group} ) ) {
+		$self->{error}       = 6;
+		$self->{errorString} = 'No group name specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	# Check for group name collision: LDAP first, then NSS if NSScheck is on
+	my ($nss_gname) = $self->_nssGroupByName( $args{group} );
+	if ( defined($nss_gname) || defined( $self->_getLDAPGroupEntry( $ldap, $args{group} ) ) ) {
+		$self->{error}       = 10;
+		$self->{errorString} = 'The group "' . $args{group} . '" already exists';
+		$self->warn;
+		return undef;
+	}
+
+	#if we don't have a GID, find the first free one
+	if ( !defined( $args{gid} ) ) {
+		my $gid = $self->_firstFreeGID( $ldap, $self->{ini}->{''}->{GIDstart} );
+		if ( !defined($gid) ) {
+			$self->{error}       = 4;
+			$self->{errorString} = 'Could not locate a free GID';
+			$self->warn;
+			return undef;
+		}
+		$args{gid} = $gid;
+	} ## end if ( !defined( $args{gid} ) )
+
+	#make sure the GID is complete numeric
+	if ( !( $args{gid} =~ /^[0123456789]*$/ ) ) {
+		$self->{error}       = 8;
+		$self->{errorString} = 'The specified GID, "' . $args{gid} . '", is not numeric';
+		$self->warn;
+		return undef;
+	}
+
+	# Check for GID collision: NSS (if NSScheck) and LDAP
+	my ($nss_gbyid) = $self->_nssGroupByGID( $args{gid} );
+	my $gid_ldap = $ldap->search(
+		base   => $self->{ini}->{''}->{groupbase},
+		filter => '(gidNumber=' . escape_filter_value( $args{gid} ) . ')',
+	);
+	if ( defined($nss_gbyid) || $gid_ldap->count > 0 ) {
+		$self->{error}       = 20;
+		$self->{errorString} = 'The GID "' . $args{gid} . '" already exists.';
+		$self->warn;
+		return undef;
+	}
+
+	# builds the posixGroup entry; primary selects the RDN attribute (cn or gid)
+	my $groupPrimary = $self->{ini}->{''}->{groupPrimary};
+	$groupPrimary = 'cn' if ( !defined($groupPrimary) );
+	my $group_rdn;
+	if ( $groupPrimary eq 'cn' ) {
+		$group_rdn = 'cn=' . $args{group};
+	} elsif ( $groupPrimary eq 'gid' ) {
+		$group_rdn = 'gid=' . $args{gid};
+	} else {
+		$self->{error}       = 12;
+		$self->{errorString} = 'groupPrimary, "' . $groupPrimary . '", is not a valid value (cn or gid)';
+		$self->warn;
+		return undef;
+	}
+	my $entry = Net::LDAP::Entry->new;
+	$entry->dn( $group_rdn . ',' . $self->{ini}->{''}->{groupbase} );
+	$entry->add(
+		objectClass => [ 'posixGroup', 'top' ],
+		gidNumber   => [ $args{gid} ],
+		cn          => [ $args{group} ],
+	);
+
+	#dump it if asked
+	if ( $args{dump} ) {
+		$entry->dump;
+	}
+
+	#call a plugin if needed
+	if ( defined( $self->{ini}->{''}->{pluginAddGroup} ) ) {
+		$self->plugin(
+			{
+				ldap  => $ldap,
+				entry => $entry,
+				do    => 'pluginAddGroup',
+			},
+			\%args
+		);
+		return undef if $self->error;
+	} ## end if ( defined( $self->{ini}->{''}->{pluginAddGroup...}))
+
+	#add it
+	my $mesg = $entry->update($ldap);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error}       = 19;
+		$self->{errorString} = '$entry->update($ldap) failed. $mesg->{errorMessage}="' . $mesg->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	}
+
+	return 1;
+} ## end sub addGroup
+
+=head2 addUser
+
+=head3 args hash
+
+=head4 user
+
+The user to create.
+
+=head4 uid
+
+The numeric user ID for the new user. If this is note defined,
+the first free one will be used.
+
+=head4 group
+
+The primary group of user. If this is not defined, the username is
+used. If the user is this is not defined, it will be set to the same
+as the user.
+
+=head4 gid
+
+If this is defined, the specified GID will be used instead of automatically
+assigning one.
+
+=head4 gecos
+
+The gecos field for the user. If this is not defined, it is set to
+the user name.
+
+=head4 shell
+
+This is the shell for the user. If this is not defined, the default
+one is used.
+
+=head4 home
+
+This is the home directory for the user. If this is not defined, the
+home prototype is used.
+
+=head4 createHome
+
+If this is specified, the default value for createHome will be overrode the
+defaults or what is specified in the config.
+
+If it exists, it assumes it does not need to be created, but it will still be
+chowned.
+
+=head4 skel
+
+Use this instead of the default skeleton or the one specified in the config file.
+
+This is skipped, if the home already exists.
+
+=head4 chmodValue
+
+Overrides the default value for this or the one specified in the config.
+
+=head4 chmodHome
+
+Overrides the default value for this or the one specified in the config.
+
+=head4 chownHome
+
+If home should be chowned. This overrides the value specified in the
+config or the default one.
+
+=head4 dump
+
+If this is true, call the dump method on the create Net::LDAP::Entry object.
+
+    #the most basic form
+    $pt->addUser({
+                  user=>'someUser',
+                  })
+
+    #do more
+    $pt->addUser({
+                  user=>'someUser',
+                  uid=>'3333',
+                  group=>'someGroup',
+                  gid=>'4444',
+                  dump=>'1',
+                   })
+
+=cut
+
+sub addUser {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	#error if no user has been specified
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	# Check for username collision: NSS (if NSScheck) and LDAP
+	my ($nss_uname) = $self->_nssUserByName( $args{user} );
+	if ( defined($nss_uname) || defined( $self->_getLDAPUserEntry( $ldap, $args{user} ) ) ) {
+		$self->{error}       = 9;
+		$self->{errorString} = 'The user "' . $args{user} . '" already exists';
+		$self->warn;
+		return undef;
+	}
+
+	# The collision check is advisory; clear any search error it recorded so it
+	# does not leak into the add below.
+	$self->errorblank;
+
+	#make sure we have gecos
+	if ( !defined( $args{gecos} ) ) {
+		$args{gecos} = $args{user};
+	}
+
+	#make sure we have a shell
+	if ( !defined( $args{shell} ) ) {
+		$args{shell} = $self->{ini}->{''}->{defaultShell};
+	}
+
+	#make sure we have a group name
+	if ( !defined( $args{group} ) ) {
+		$args{group} = $args{user};
+	}
+
+	#makes sure the UID is defined
+	if ( !defined( $args{uid} ) ) {
+		#gets it if it not defined
+		my $uid = $self->_firstFreeUID( $ldap, $self->{ini}->{''}->{UIDstart} );
+		if ( !defined($uid) ) {
+			$self->{error}       = 3;
+			$self->{errorString} = 'Could not locate a free UID';
+			$self->warn;
+			return undef;
+		}
+		$args{uid} = $uid;
+	} ## end if ( !defined( $args{uid} ) )
+
+	#make sure the UID is complete numeric
+	if ( !( $args{uid} =~ /^[0123456789]*$/ ) ) {
+		$self->{error}       = 7;
+		$self->{errorString} = 'The specified UID, "' . $args{uid} . '", is not numeric';
+		$self->warn;
+		return undef;
+	}
+
+	# Create the primary group if it does not exist in LDAP (or NSS when NSScheck is on)
+	my $group_entry = $self->_getLDAPGroupEntry( $ldap, $args{group} );
+	my ($nss_grp) = $self->_nssGroupByName( $args{group} );
+	if ( !defined($group_entry) && !defined($nss_grp) ) {
+		$self->addGroup(
+			{
+				group => $args{group},
+				gid   => $args{gid},
+				dump  => $args{dump},
+			}
+		);
+		$group_entry = $self->_getLDAPGroupEntry( $ldap, $args{group} );
+	} ## end if ( !defined($group_entry) && !defined($nss_grp...))
+
+	# Get GID from LDAP entry if available, otherwise fall back to NSS
+	if ( defined($group_entry) ) {
+		$args{gid} = scalar( $group_entry->get_value('gidNumber') );
+	} elsif ( defined($nss_grp) ) {
+		( undef, undef, $args{gid} ) = $self->_nssGroupByName( $args{group} );
+	}
+
+	#build the user
+	$args{home} = $self->{ini}->{''}->{HOMEproto};
+	$args{home} =~ s/\%\%USERNAME\%\%/$args{user}/g;
+
+	# builds the posixAccount entry
+	my $cn    = $args{user};
+	my $gecos = defined( $args{gecos} ) ? $args{gecos} : $args{user};
+	my $shell = defined( $args{shell} ) ? $args{shell} : '/sbin/nologin';
+
+	# primary selects the RDN attribute (uid, cn, or uidNumber)
+	my $userPrimary = $self->{ini}->{''}->{userPrimary};
+	$userPrimary = 'uid' if ( !defined($userPrimary) );
+	my $user_rdn;
+	if ( $userPrimary eq 'uid' ) {
+		$user_rdn = 'uid=' . $args{user};
+	} elsif ( $userPrimary eq 'uidNumber' ) {
+		$user_rdn = 'uidNumber=' . $args{uid};
+	} elsif ( $userPrimary eq 'cn' ) {
+		$user_rdn = 'cn=' . $cn;
+	} else {
+		$self->{error}       = 12;
+		$self->{errorString} = 'userPrimary, "' . $userPrimary . '", is not a valid value (uid, cn, or uidNumber)';
+		$self->warn;
+		return undef;
+	}
+	my $entry = Net::LDAP::Entry->new;
+	$entry->dn( $user_rdn . ',' . $self->{ini}->{''}->{userbase} );
+	$entry->add(
+		objectClass   => [ 'top', 'account', 'posixAccount' ],
+		uidNumber     => [ $args{uid} ],
+		gidNumber     => [ $args{gid} ],
+		uid           => [ $args{user} ],
+		homeDirectory => [ $args{home} ],
+		gecos         => [$gecos],
+		loginShell    => [$shell],
+		cn            => [$cn],
+		description   => [$gecos],
+	);
+
+	#call a plugin if needed
+	if ( defined( $self->{ini}->{''}->{pluginAddUser} ) ) {
+		$self->plugin(
+			{
+				ldap  => $ldap,
+				entry => $entry,
+				do    => 'pluginAddUser',
+			},
+			\%args
+		);
+		return undef if $self->error;
+	} ## end if ( defined( $self->{ini}->{''}->{pluginAddUser...}))
+
+	#add it
+	my $mesg = $entry->update($ldap);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error}       = 19;
+		$self->{errorString} = '$entry->update($ldap) failed. $mesg->{errorMessage}="' . $mesg->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	}
+
+	#dump it if needed
+	if ( $args{dump} ) {
+		$entry->dump;
+	}
+
+	#create the home directory if needed, after getting the required values
+	if ( !defined( $args{createHome} ) ) {
+		$args{createHome} = $self->{ini}->{''}->{createHome};
+	}
+	if ( !defined( $args{skel} ) ) {
+		$args{skel} = $self->{ini}->{''}->{skeletonHome};
+	}
+	if ( !defined( $args{chownHome} ) ) {
+		$args{chownHome} = $self->{ini}->{''}->{chownHome};
+	}
+	if ( !defined( $args{chmodHome} ) ) {
+		$args{chmodHome} = $self->{ini}->{''}->{chmodHome};
+	}
+	if ( !defined( $args{chmodValue} ) ) {
+		$args{chmodValue} = $self->{ini}->{''}->{chmodValue};
+	}
+	if ( $args{createHome} ) {
+		if ( !-e $args{home} ) {
+			#copy it
+			system( 'cp -r ' . shell_quote( $args{skel} ) . ' ' . shell_quote( $args{home} ) );
+			if ( $? ne '0' ) {
+				$self->{error}       = 22;
+				$self->{errorString} = 'Copying home from "' . $args{skel} . '" to "' . $args{home} . '" failed';
+				$self->warn;
+				return undef;
+			}
+
+			#chown it if needed
+			if ( $args{chownHome} ) {
+				system(   'chown -R '
+						. shell_quote( $args{user} ) . ':'
+						. shell_quote( $args{group} ) . ' '
+						. shell_quote( $args{home} ) );
+				if ( $? ne '0' ) {
+					$self->{error}       = 23;
+					$self->{errorString} = 'Chowning "' . $args{home} . '" to "' . $args{chmodValue} . '" failed';
+					$self->warn;
+					return undef;
+				}
+			} ## end if ( $args{chownHome} )
+
+			#chmod it if needed
+			if ( $args{chmodHome} ) {
+				system( 'chmod -R ' . shell_quote( $args{chmodValue} ) . ' ' . shell_quote( $args{home} ) );
+				if ( $? ne '0' ) {
+					$self->{error}       = 24;
+					$self->{errorString} = 'Chmoding "' . $args{home} . '" to "' . $args{chmodValue} . '" failed';
+					$self->warn;
+					return undef;
+				}
+			}
+		} ## end if ( !-e $args{home} )
+	} ## end if ( $args{createHome} )
+
+	return 1;
+} ## end sub addUser
+
+=head2 connect
+
+This returns a bound LDAP connection using the information in the config
+file. The connection is created on first use and then cached on the object,
+so one TCP connect, optional StartTLS, and bind serve every subsequent call
+rather than being repeated per method call. Before reuse the cached
+connection is revalidated — cheaply on every call, and with a RootDSE search
+once it has sat idle — and transparently re-established when it has gone
+away or the object has been carried across a fork.
+
+    my $ldap=$pt->connect;
+
+=cut
+
+# How long (seconds) a cached connection may sit idle before it must prove
+# itself with a RootDSE search instead of just a socket check. A server-side
+# close is not visible to getpeername until the EOF is read, so an idle
+# connection cannot be trusted on the socket check alone.
+my $ldap_connection_idle_revalidate_seconds = 10;
+
+sub connect {
+	my $self = $_[0];
+
+	$self->errorblank;
+
+	# Reuse the cached bound connection when possible. The PID check keeps a
+	# socket from being shared across forked workers.
+	my $cached = $self->{ldapConnection};
+	if ( $cached && ( $self->{ldapConnectionPid} // 0 ) == $$ ) {
+		my $socket = $cached->socket;
+		my $alive  = ( $socket && $socket->connected ) ? 1 : 0;
+
+		if ( $alive
+			&& ( time() - ( $self->{ldapConnectionLastUsed} // 0 ) ) > $ldap_connection_idle_revalidate_seconds )
+		{
+			my $mesg
+				= eval { $cached->search( base => '', scope => 'base', filter => '(objectClass=*)', attrs => ['1.1'] ) };
+			$alive = ( $mesg && !$mesg->code ) ? 1 : 0;
+		}
+
+		if ($alive) {
+			$self->{ldapConnectionLastUsed} = time();
+			return $cached;
+		}
+	} ## end if ( $cached && ( $self->{ldapConnectionPid...}))
+	delete $self->{ldapConnection};
+
+	#try to connect
+	my $ldap = Net::LDAP->new( $self->{ini}->{''}->{server}, port => $self->{ini}->{''}->{port} );
+
+	#check if it connected or not
+	if ( !$ldap ) {
+		$self->{error}       = 11;
+		$self->{errorString} = 'Failed to connect to LDAP';
+		$self->warn;
+		return undef;
+	}
+
+	#start TLS if it is needed
+	my $mesg;
+	if ( $self->{ini}->{''}->{starttls} ) {
+		$mesg = $ldap->start_tls(
+			verify     => $self->{ini}->{''}->{TLSverify},
+			sslversion => $self->{ini}->{''}->{SSLversion},
+			ciphers    => $self->{ini}->{''}->{SSLciphers},
+		);
+
+		if ( $mesg->{errorMessage} ne '' ) {
+			$self->{error}       = 13;
+			$self->{errorString} = '$ldap->start_tls failed. $mesg->{errorMessage}="' . $mesg->{errorMessage} . '"';
+			$self->warn;
+			return undef;
+		}
+	} ## end if ( $self->{ini}->{''}->{starttls} )
+
+	#bind
+	$mesg = $ldap->bind( $self->{ini}->{''}->{bind}, password => $self->{ini}->{''}->{pass}, );
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error} = 13;
+		$self->{errorString}
+			= 'Binding to the LDAP server failed. $mesg->{errorMessage}="' . $mesg->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	}
+
+	$self->{ldapConnection}         = $ldap;
+	$self->{ldapConnectionPid}      = $$;
+	$self->{ldapConnectionLastUsed} = time();
+
+	return $ldap;
+} ## end sub connect
+
+=head2 deleteGroup
+
+This removes a group.
+
+    $pt->deleteGroup('someGroup');
+
+=cut
+
+sub deleteGroup {
+	my $self  = $_[0];
+	my $group = $_[1];
+
+	$self->errorblank;
+
+	#error if we don't have a group name
+	if ( !defined($group) ) {
+		$self->{error}       = 6;
+		$self->{errorString} = 'No group name specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPGroupEntry( $ldap, $group );
+	if ( !defined($entry) ) {
+		$self->{error}       = 10;
+		$self->{errorString} = 'The group "' . $group . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	#call a plugin if needed
+	if ( defined( $self->{ini}->{''}->{pluginDeleteGroup} ) ) {
+		$self->plugin(
+			{
+				ldap  => $ldap,
+				entry => $entry,
+				do    => 'pluginDeleteGroup',
+			},
+			{
+				group => $group,
+			}
+		);
+		return undef if $self->error;
+	} ## end if ( defined( $self->{ini}->{''}->{pluginDeleteGroup...}))
+
+	#delete the entry
+	$entry->delete();
+	my $mesg = $entry->update($ldap);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error} = 13;
+		$self->{errorString}
+			= 'Deleting entry "' . $entry->dn . '" failed. $mesg->{errorMessage}="' . $mesg->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	}
+
+	return 1;
+} ## end sub deleteGroup
+
+=head2 deleteUser
+
+This removes a user.
+
+Only LDAP is touched at this time, so if a user is a member of a group
+setup in '/etc/groups', then it won't be removed from that group.
+
+This does not remove the user's old home directory.
+
+=head3 arge hash
+
+'user' is the only required value.
+
+=head4 user
+
+This is the user to be removed.
+
+=head4 removeHome
+
+This removes the home directory of the user.
+
+=head4 removeGroup
+
+Remove the primary group if it is empty.
+
+    #the most basic form
+    $pt->deleteUser({
+                  user=>'someUser',
+                  })
+
+    #do more
+    $pt->deleteUser({
+                     user=>'someUser',
+                     removeHome=>'1',
+                     removeGroup=>'0',
+                     })
+
+=cut
+
+sub deleteUser {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	#make sure a group if specifed
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	#find the user entry in LDAP
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exists';
+		$self->warn;
+		return undef;
+	}
+	my $uid = $entry->get_value('uidNumber');
+	my $gid = $entry->get_value('gidNumber');
+	my $dir = $entry->get_value('homeDirectory');
+
+	#check if the primary group exists in LDAP
+	my $gname_mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{groupbase},
+		filter => '(&(objectClass=posixGroup)(gidNumber=' . escape_filter_value($gid) . '))',
+	);
+	my $gname_entry = $gname_mesg->pop_entry;
+	my $gname       = defined($gname_entry) ? $gname_entry->get_value('cn') : undef;
+	my $removeGroup = defined($gname)       ? 1                             : 0;
+
+	#we check this here as checking it after wards after deleting the user does not work
+	my $onlyMember;
+	if ( !defined( $args{removeGroup} ) ) {
+		$args{removeGroup} = $self->{ini}->{''}->{removeGroup};
+	}
+	if ( $args{removeGroup} ) {
+		#check if it the only member of that group
+		$onlyMember = $self->onlyMember(
+			{
+				user  => $args{user},
+				group => $gname,
+			}
+		);
+	}
+
+	#call a plugin if needed
+	if ( defined( $self->{ini}->{''}->{pluginDeleteUser} ) ) {
+		$self->plugin(
+			{
+				ldap  => $ldap,
+				entry => $entry,
+				do    => 'pluginDeleteUser',
+			},
+			\%args
+		);
+		return undef if $self->error;
+	} ## end if ( defined( $self->{ini}->{''}->{pluginDeleteUser...}))
+
+	#delete the entry
+	$entry->delete();
+	my $mesg = $entry->update($ldap);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error} = 13;
+		$self->{errorString}
+			= 'Deleting entry "' . $entry->dn . '" failed. $mesg->{errorMessage}="' . $mesg->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	}
+
+	#remove the primary group if requested...
+	if ( $args{removeGroup} ) {
+		#proceede further if it is the only member
+		if ($onlyMember) {
+			#figure out if it is a LDAP group or not
+			my $returned = $self->isLDAPgroup($gname);
+			#if it is a LDAP group, remove it
+			if ($returned) {
+				$self->deleteGroup($gname);
+			}
+		}
+	} ## end if ( $args{removeGroup} )
+
+	#remove the user from what ever groups they are in, in LDAP
+	$self->removeUserFromGroups( $args{user} );
+
+	#remove the primary group if requested...
+	if ( !defined( $args{removeHome} ) ) {
+		$args{removeHome} = $self->{ini}->{''}->{removeHome};
+	}
+	if ( $args{removeHome} ) {
+		system( 'rm -rf ' . shell_quote($dir) );
+		if ( $? ne '0' ) {
+			$self->{error}       = 26;
+			$self->{errorString} = 'rm -rf ' . shell_quote($dir) . ' has failed failed';
+			$self->warn;
+			return undef;
+		}
+	}
+
+	return 1;
+} ## end sub deleteUser
+
+=head2 findGroupDN
+
+This locates a DN for a already setup group.
+
+    my $dn=$pt->findGroupDN('someGroup');
+
+=cut
+
+sub findGroupDN {
+	my $self  = $_[0];
+	my $group = $_[1];
+
+	$self->errorblank;
+
+	#make sure a group if specifed
+	if ( !defined($group) ) {
+		$self->{error}       = 6;
+		$self->{errorString} = 'No group name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	my $entry = $self->_getLDAPGroupEntry( $ldap, $group );
+
+	#if $entry is not defined or does not exist under the specified base
+	if ( !defined($entry) ) {
+		$self->{error} = 15;
+		$self->{errorString}
+			= 'The group "'
+			. $group
+			. '" does not exist in specified group base, "'
+			. $self->{ini}->{''}->{groupbase} . '", ';
+		$self->warn;
+		return undef;
+	} ## end if ( !defined($entry) )
+
+	#if we get here, it means we have a entry... thus we have a DN
+	return $entry->dn;
+} ## end sub findGroupDN
+
+=head2 findUserDN
+
+This locates a DN for a already setup group.
+
+    my $dn=$pt->findUserDN('someUser');
+
+=cut
+
+sub findUserDN {
+	my $self = $_[0];
+	my $user = $_[1];
+
+	$self->errorblank;
+
+	#make sure a group if specifed
+	if ( !defined($user) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $user );
+
+	#if $entry is not defined or does not exist under the specified base
+	if ( !defined($entry) ) {
+		$self->{error} = 18;
+		$self->{errorString}
+			= 'The user "'
+			. $user
+			. '" does not exist in specified group base, "'
+			. $self->{ini}->{''}->{userbase} . '", ';
+		$self->warn;
+		return undef;
+	} ## end if ( !defined($entry) )
+
+	#if we get here, it means we have a entry... thus we have a DN
+	return $entry->dn;
+} ## end sub findUserDN
+
+=head2 getUserEntry
+
+Fetch a Net::LDAP::Entry object of a user.
+
+=head3 args hash
+
+=head4 user
+
+This is the user to fetch a Net::LDAP::Entry
+of.
+
+    my $entry=$pt->getUserEntry({
+                                 user=>'someUser',
+                                 });
+
+=head4 attrs
+
+Optional arrayref of attribute names to fetch. Only needed to ask for an
+operational attribute such as C<entryUUID>, which a directory will not return
+unless it is named. Such a list must include C<'*'> as well, or the ordinary
+user attributes are dropped along with everything else unnamed. Omitted, the
+search takes the server default.
+
+    my $entry=$pt->getUserEntry({
+                                 user  => 'someUser',
+                                 attrs => [ '*', 'entryUUID' ],
+                                 });
+
+=cut
+
+sub getUserEntry {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	#error if we don't have a group name
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user}, $args{attrs} );
+	if ( !defined($entry) ) {
+		# _getLDAPUserEntry sets an error (32) on a genuine search failure; only
+		# fall back to "does not exist" (17) when the miss was clean, so a real
+		# LDAP/filter error is not masked as a plain not-found.
+		if ( !$self->{error} ) {
+			$self->{error}       = 17;
+			$self->{errorString} = 'The user "' . $args{user} . '" does not exists';
+		}
+		$self->warn;
+		return undef;
+	} ## end if ( !defined($entry) )
+
+	return $entry;
+} ## end sub getUserEntry
+
+=head2 groupAddUser
+
+This adds a user from a group.
+
+=head3 args hash
+
+=head4 group
+
+The group to act on.
+
+=head4 user
+
+The user to act remove from the group.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->groupAddUser({
+                       group=>'someGroup',
+                       user=>'someUser',
+                       })
+
+=cut
+
+sub groupAddUser {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	#error if we don't have a group name
+	if ( !defined( $args{group} ) ) {
+		$self->{error}       = 6;
+		$self->{errorString} = 'No group name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#error if no user has been specified
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	my $entry = $self->_getLDAPGroupEntry( $ldap, $args{group} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 14;
+		$self->{errorString} = 'The group "' . $args{group} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$entry->add( memberUid => $args{user} );
+
+	#call a plugin if needed
+	if ( defined( $self->{ini}->{''}->{pluginGroupAddUser} ) ) {
+		$self->plugin(
+			{
+				ldap  => $ldap,
+				entry => $entry,
+				do    => 'pluginGroupAddUser',
+			},
+			\%args
+		);
+		return undef if $self->error;
+	} ## end if ( defined( $self->{ini}->{''}->{pluginGroupAddUser...}))
+
+	#update the entry
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 13;
+		$self->{errorString}
+			= 'Adding the user, "'
+			. $args{user}
+			. '", to  "'
+			. $entry->dn
+			. '" failed. $mesg2->{errorMessage}="'
+			. $mesg2->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	#dump the entry if asked
+	if ( $args{dump} ) {
+		$entry->dump;
+	}
+
+	return 1;
+} ## end sub groupAddUser
+
+=head2 groupGIDchange
+
+This changes the GID for a group.
+
+=head3 args hash
+
+=head4 group
+
+The group to act on.
+
+=head4 gid
+
+The GID to change this group to.
+
+=head4 userUpdate
+
+Update any user that has the old GID as their primary GID. This defaults to
+true, '1'.
+
+=head4 dump
+
+Call the dump method on the group afterwards.
+
+    $pt->groupGIDchange({
+                         group=>'someGroup',
+                         gid=>'2222',
+                         })
+
+
+=cut
+
+sub groupGIDchange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	#error if we don't have a group name
+	if ( !defined( $args{group} ) ) {
+		$self->{error}       = 6;
+		$self->{errorString} = 'No group name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#error if no user has been specified
+	if ( !defined( $args{gid} ) ) {
+		$self->{error}       = 28;
+		$self->{errorString} = 'No GID specified';
+		$self->warn;
+		return undef;
+	}
+
+	#make sure the GID is complete numeric
+	if ( !( $args{gid} =~ /^[0123456789]*$/ ) ) {
+		$self->{error}       = 8;
+		$self->{errorString} = 'The specified GID, "' . $args{gid} . '", is not numeric';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	my $entry = $self->_getLDAPGroupEntry( $ldap, $args{group} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 14;
+		$self->{errorString} = 'The group "' . $args{group} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+	my $gid = $entry->get_value('gidNumber');
+
+	$entry->delete( gidNumber => $gid );
+	$entry->add( gidNumber => $args{gid} );
+
+	#call a plugin if needed
+	if ( defined( $self->{ini}->{''}->{pluginGroupGIDchange} ) ) {
+		$self->plugin(
+			{
+				ldap  => $ldap,
+				entry => $entry,
+				do    => 'pluginGroupGIDchange',
+			},
+			\%args
+		);
+		return undef if $self->error;
+	} ## end if ( defined( $self->{ini}->{''}->{pluginGroupGIDchange...}))
+
+	#update the entry
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 29;
+		$self->{errorString}
+			= 'Updating the GID from "'
+			. $gid
+			. '" to "'
+			. $args{gid}
+			. '" for "'
+			. $entry->dn
+			. '" failed. $mesg2->{errorMEssage}="'
+			. $mesg2->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	#dump the entry if asked
+	if ( $args{dump} ) {
+		$entry->dump;
+	}
+
+	#return successfully now if don't have to update any possible users
+	if ( !defined( $args{userUpdate} ) ) {
+		$args{userUpdate} = $self->{ini}->{''}->{userUpdate};
+	}
+	if ( !$args{userUpdate} ) {
+		return 1;
+	}
+
+	#we now do another search for the purpose of updating any users with the old GID
+	my $mesg3 = $ldap->search(
+		base   => $self->{ini}->{''}->{userbase},
+		filter => '(&(objectClass=posixAccount) (gidNumber=' . escape_filter_value($gid) . '))'
+	);
+	if ( $mesg3->{errorMessage} ne '' ) {
+		$self->{error} = 37;
+		$self->{errorString}
+			= 'The search for posixAccounts entries that need updating failed. base="'
+			. $self->{ini}->{''}->{userbase}
+			. '" $mesg3->{errorMessage}="'
+			. $mesg3->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg3->{errorMessage} ne '' )
+	$entry = $mesg3->pop_entry;
+
+	#if no entries are found, nothing needs updated
+	if ( !defined($entry) ) {
+		return 1;
+	}
+
+	#go through each one and update it
+	my $loop = 1;
+	while ($loop) {
+		$entry->delete( 'gidNumber' => $gid );
+		$entry->add( gidNumber => $args{gid} );
+
+		#update the entry
+		my $mesg4 = $entry->update($ldap);
+		if ( $mesg2->{errorMessage} ne '' ) {
+			$self->{error} = 29;
+			$self->{errorString}
+				= 'Changing the GID to "'
+				. $args{gid}
+				. '" from "'
+				. $gid
+				. '" for  "'
+				. $entry->dn
+				. '" failed. $mesg4->{errorMessage}="'
+				. $mesg4->{errorMessage} . '"';
+			$self->warn;
+			return undef;
+		} ## end if ( $mesg2->{errorMessage} ne '' )
+
+		#dump the entry if asked
+		if ( $args{dump} ) {
+			$entry->dump;
+		}
+
+		#get the next entry and decide it it should continue or not
+		$entry = $mesg3->pop_entry;
+		if ( !defined($entry) ) {
+			$loop = 0;
+		}
+	} ## end while ($loop)
+
+	return 1;
+} ## end sub groupGIDchange
+
+=head2 groupDescriptionChange
+
+Sets the C<description> attribute of a posixGroup entry to a single value,
+replacing any existing value. Pass an empty string or omit C<description> to
+clear the attribute entirely.
+
+=head3 args hash
+
+=head4 group
+
+The group to act on.
+
+=head4 description
+
+The new description. Pass an empty string to clear.
+
+    $pt->groupDescriptionChange({ group => 'someGroup', description => 'A description' });
+
+=cut
+
+sub groupDescriptionChange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{group} ) ) {
+		$self->{error}       = 6;
+		$self->{errorString} = 'No group name specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPGroupEntry( $ldap, $args{group} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 14;
+		$self->{errorString} = 'The group "' . $args{group} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	my $new_desc = $args{description} // '';
+	if ( $new_desc eq '' ) {
+		$entry->delete('description');
+	} else {
+		$entry->replace( description => $new_desc );
+	}
+
+	my $update = $entry->update($ldap);
+	if ( $update->code ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Updating description on "' . $entry->dn . '" failed: ' . $update->error;
+		$self->warn;
+		return undef;
+	}
+
+	return 1;
+} ## end sub groupDescriptionChange
+
+=head2 groupRemoveUser
+
+This removes a user from a group.
+
+=head3 args hash
+
+=head4 group
+
+The group to act on.
+
+=head4 user
+
+The user to act remove from the group.
+
+=head4 dump
+
+Call the dump method on the group afterwards.
+
+    $pt->groupRemoveUser({
+                       group=>'someGroup',
+                       user=>'someUser',
+                       })
+
+=cut
+
+sub groupRemoveUser {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	#error if we don't have a group name
+	if ( !defined( $args{group} ) ) {
+		$self->{error}       = 6;
+		$self->{errorString} = 'No group name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#error if no user has been specified
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	my $entry = $self->_getLDAPGroupEntry( $ldap, $args{group} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 14;
+		$self->{errorString} = 'The group "' . $args{group} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$entry->delete( memberUid => $args{user} );
+
+	#call a plugin if needed
+	if ( defined( $self->{ini}->{''}->{pluginGroupRemoveUser} ) ) {
+		$self->plugin(
+			{
+				ldap  => $ldap,
+				entry => $entry,
+				do    => 'pluginGroupRemoveUser',
+			},
+			\%args
+		);
+		return undef if $self->error;
+	} ## end if ( defined( $self->{ini}->{''}->{pluginGroupRemoveUser...}))
+
+	#update the entry
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 13;
+		$self->{errorString}
+			= 'Removing the user, "'
+			. $args{user}
+			. '", from  "'
+			. $entry->dn
+			. '" failed. $mesg2->{errorMessage}="'
+			. $mesg2->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	#dump the entry if asked
+	if ( $args{dump} ) {
+		$entry->dump;
+	}
+
+	return 1;
+} ## end sub groupRemoveUser
+
+=head2 groupClean
+
+This checks through the groups setup in LDAP and removes any group that does not exist.
+
+=head3 args hash
+
+=head4 dump
+
+If this is specified, the dump method is called on any updated entry. If this is not
+defined, it defaults to false.
+
+    $pt->groupClean;
+
+    #do the same thing as above, but do $entry->dump for any changed entry
+    $pt->groupClean({dump=>'1'});
+
+=cut
+
+sub groupClean {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	#search and get the first entry
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{groupbase},
+		filter => '(objectClass=posixGroup)',
+	);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error} = 27;
+		$self->{errorString}
+			= 'Fetching a list of posixGroup objects under "'
+			. $self->{ini}->{''}->{groupbase} . '"'
+			. $mesg->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	}
+
+	#get the first entry
+	my $entry = $mesg->pop_entry;
+
+	#if the entry is not defined, there are no groups
+	if ( !defined($entry) ) {
+		return 1;
+	}
+
+	#process each one
+	my $loop = 1;
+	while ($loop) {
+		my @members = $entry->get_value('memberUid');
+		#if there is no $members[0], it means the group
+		#has no members listed
+		if ( defined( $members[0] ) ) {
+			my $int     = 0;
+			my $changed = 0;    #records if any changes have happened or not
+			while ( defined( $members[$int] ) ) {
+				my $member_entry = $self->_getLDAPUserEntry( $ldap, $members[$int] );
+				#if it is not defined, it means the user does not exist
+				if ( !defined($member_entry) ) {
+					$entry->delete( 'memberUid' => $members[$int] );
+					$changed = 1;
+				}
+
+				$int++;
+			} ## end while ( defined( $members[$int] ) )
+
+			# The per-member existence checks are cleanup lookups; clear any
+			# search error they recorded so it does not leak past this loop.
+			$self->errorblank;
+
+			#if it changed, update it
+			if ($changed) {
+				my $mesg2 = $entry->update($ldap);
+				if ( $mesg->{errorMessage} ne '' ) {
+					$self->{error} = 28;
+					$self->{errorString}
+						= 'Failed to update the entry, "'
+						. $entry->dn
+						. '". $mesg2->{errorMessage}="'
+						. $mesg2->{errorMessage} . '"';
+					$self->warn;
+					return undef;
+				} ## end if ( $mesg->{errorMessage} ne '' )
+				if ( $args{dump} ) {
+					$entry->dump;
+				}
+			} ## end if ($changed)
+		} ## end if ( defined( $members[0] ) )
+
+		#get the next entry
+		$entry = $mesg->pop_entry;
+		#exit this loop if it is not defined... meaning we reached the end
+		if ( !defined($entry) ) {
+			$loop = 0;
+		}
+	} ## end while ($loop)
+
+	return 1;
+} ## end sub groupClean
+
+=head2 getGroups
+
+Returns all posixGroup entries found in LDAP under the configured group base.
+
+Returns an array ref of L<Net::LDAP::Entry> objects, or an empty array ref if
+no groups exist. Each entry provides the standard posixGroup attributes such
+as C<cn>, C<gidNumber>, and C<memberUid>.
+
+    my $groups = $pt->getGroups;
+    for my $entry (@{$groups}) {
+        printf "%-20s %s\n", $entry->get_value('cn'), $entry->get_value('gidNumber');
+    }
+
+=cut
+
+sub getGroups {
+	my $self = $_[0];
+
+	$self->errorblank;
+
+	my $ldap = $self->connect();
+
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{groupbase},
+		filter => '(objectClass=posixGroup)',
+	);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error} = 27;
+		$self->{errorString}
+			= 'Fetching posixGroup objects under "'
+			. $self->{ini}->{''}->{groupbase}
+			. '" failed. '
+			. $mesg->{errorMessage};
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg->{errorMessage} ne '' )
+
+	my @groups;
+	my $entry = $mesg->pop_entry;
+	while ( defined($entry) ) {
+		push @groups, $entry;
+		$entry = $mesg->pop_entry;
+	}
+
+	return \@groups;
+} ## end sub getGroups
+
+=head2 getUsers
+
+Returns all posixAccount entries found in LDAP under the configured user base.
+
+Returns an array ref of L<Net::LDAP::Entry> objects, or an empty array ref if
+no users exist. Each entry provides the standard posixAccount attributes such
+as C<uid>, C<uidNumber>, C<gidNumber>, C<homeDirectory>, C<loginShell>, and
+C<gecos>.
+
+    my $users = $pt->getUsers;
+    for my $entry (@{$users}) {
+        printf "%-20s %s\n", $entry->get_value('uid'), $entry->get_value('uidNumber');
+    }
+
+=cut
+
+sub getUsers {
+	my $self = $_[0];
+
+	$self->errorblank;
+
+	my $ldap = $self->connect();
+
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{userbase},
+		filter => '(objectClass=posixAccount)',
+	);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error} = 37;
+		$self->{errorString}
+			= 'Fetching posixAccount objects under "'
+			. $self->{ini}->{''}->{userbase}
+			. '" failed. '
+			. $mesg->{errorMessage};
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg->{errorMessage} ne '' )
+
+	my @users;
+	my $entry = $mesg->pop_entry;
+	while ( defined($entry) ) {
+		push @users, $entry;
+		$entry = $mesg->pop_entry;
+	}
+
+	return \@users;
+} ## end sub getUsers
+
+=head2 isLDAPgroup
+
+This tests if a group is in LDAP or not.
+
+    my $returned=$pt->isLDAPgroup('someGroup');
+    if($returned){
+        print "Yes!\n";
+    }else{
+        print "No!\n";
+    }
+
+=cut
+
+sub isLDAPgroup {
+	my $self  = $_[0];
+	my $group = $_[1];
+
+	$self->errorblank;
+
+	#make sure a group if specifed
+	if ( !defined($group) ) {
+		$self->{error}       = 6;
+		$self->{errorString} = 'No group name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	my $entry = $self->_getLDAPGroupEntry( $ldap, $group );
+
+	#if $entry is not defined or does not exist under the specified base
+	if ( !defined($entry) ) {
+		return undef;
+	}
+
+	return 1;
+} ## end sub isLDAPgroup
+
+=head2 isLDAPuser
+
+This tests if a group is in LDAP or not.
+
+    my $returned=$pt->isLDAPuser('someUser');
+    if($returned){
+        print "Yes!\n";
+    }else{
+        print "No!\n";
+    }
+
+=cut
+
+sub isLDAPuser {
+	my $self = $_[0];
+	my $user = $_[1];
+
+	$self->errorblank;
+
+	#make sure a group if specifed
+	if ( !defined($user) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $user );
+
+	#if $entry is not defined or does not exist under the specified base
+	if ( !defined($entry) ) {
+		return undef;
+	}
+
+	return 1;
+} ## end sub isLDAPuser
+
+=head2 onlyMember
+
+This figures out if a user is the only member of a group.
+
+This returns true if the user is the only member of that group. A value
+of false means that user is not in that group and there are no members or
+that it that there are other members.
+
+=head3 args hash
+
+Both 'user' and 'group' are required.
+
+=head4 user
+
+This is the user it is checking to see if it is the only member of a
+group.
+
+=head4 group
+
+This is the group to check.
+
+    my $returned=$pt->onlyMember({
+                       user=>'someUser',
+                       group=>'someGroup',
+                       });
+
+
+=cut
+
+sub onlyMember {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	#error is no group is specified
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified.';
+		$self->warn;
+		return undef;
+	}
+
+	#error is no group is specified
+	if ( !defined( $args{group} ) ) {
+		$self->{error}       = 6;
+		$self->{errorString} = 'No group name specified.';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $grp_entry = $self->_getLDAPGroupEntry( $ldap, $args{group} );
+	if ( !defined($grp_entry) ) {
+		$self->{error}       = 14;
+		$self->{errorString} = 'The group "' . $args{group} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+	my $ggid = $grp_entry->get_value('gidNumber');
+
+	my $usr_entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($usr_entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exists';
+		$self->warn;
+		return undef;
+	}
+	my $gid = $usr_entry->get_value('gidNumber');
+
+	#get the list of explicit members from LDAP
+	my @membersA = $grp_entry->get_value('memberUid');
+
+	#handle it if there are no group members
+	if ( !defined( $membersA[0] ) ) {
+		#if the group's GID and the user's primary GID are the same
+		#here then it means the user is not explicityly as a member of that group
+		if ( $ggid eq $gid ) {
+			return 1;
+		}
+
+		#if we get here, the group has no explicityly listed members
+		#and the user is not a member of the group
+		return undef;
+	} ## end if ( !defined( $membersA[0] ) )
+
+	#check each member to see if it is not the user in question
+	#while this may seem stupid, there is a possibiltiy that the user
+	#has been listed in a group more than once...
+	my $int = 0;
+	while ( defined( $membersA[$int] ) ) {
+		if ( $membersA[$int] ne $args{user} ) {
+			return undef;
+		}
+
+		$int++;
+	}
+
+	return 1;
+} ## end sub onlyMember
+
+=head2 plugin
+
+This processes series plugins.
+
+=head3 opts hash
+
+This is the first required hash.
+
+=head4 ldap
+
+This is the current LDAP connect.
+
+=head4 do
+
+This contains the variable it should reference for what plugins to run.
+
+=head4 entry
+
+This is the LDAP entry to work on.
+
+=head3 args hash
+
+This is the hash that was passed to the function calling the plugin.
+
+=cut
+
+sub plugin {
+	my $self = $_[0];
+	my $opts;
+	my %opts;
+	if ( defined( $_[1] ) ) {
+		%opts = %{ $_[1] };
+	}
+	my %args;
+	if ( defined( $_[2] ) ) {
+		%args = %{ $_[2] };
+	}
+
+	$self->errorblank;
+
+	#error if no LDAP connection is present
+	if ( !defined( $opts{ldap} ) ) {
+		$self->{error}       = 38;
+		$self->{errorString} = 'No LDAP connection passed';
+		$self->warn;
+		return undef;
+	}
+
+	#error if no LDAP connection is present
+	if ( !defined( $opts{do} ) ) {
+		$self->{error}       = 39;
+		$self->{errorString} = 'What selection of plugins to process has not been specified. $opts{do} is undefined';
+		$self->warn;
+		return undef;
+	}
+
+	#error if no LDAP connection is present
+	if ( !defined( $opts{entry} ) ) {
+		$self->{error}       = 42;
+		$self->{errorString} = 'No Net::LDAP::Entry passed. $opts{entry} is undefined';
+		$self->warn;
+		return undef;
+	}
+
+	#error if the LDAP entry that is specified is not a Net::LDAP::Entry object
+	if ( ref( $opts{entry} ) ne 'Net::LDAP::Entry' ) {
+		$self->{error}       = 43;
+		$self->{errorString} = '$opts{entry} is not a Net::LDAP::Entry object';
+		$self->warn;
+		return undef;
+	}
+
+	#error if no entry connection is present
+	if ( ref( $opts{ldap} ) ne 'Net::LDAP' ) {
+		$self->{error}       = 44;
+		$self->{errorString} = '$opts{ldap} is not a Net::LDAP object';
+		$self->warn;
+		return undef;
+	}
+
+	#
+	$opts{self} = $self;
+
+	#make sure the specified config exists
+	if ( !defined( $self->{ini}->{''}->{ $opts{do} } ) ) {
+		$self->{error}       = 40;
+		$self->{errorString} = 'The variable "' . $opts{do} . '" does not exist in the config';
+		$self->warn;
+		return undef;
+	}
+
+	#split the plugin apart
+	my @plugins = split( /,/, $self->{ini}->{''}->{ $opts{do} } );
+
+	#process each one
+	my $int = 0;
+	while ( defined( $plugins[$int] ) ) {
+		my %returned;
+		# The eval must assign to the enclosing lexical %returned — a 'my'
+		# inside the eval string would declare a shadowing copy and make the
+		# $returned{error} check below always see an empty hash, silently
+		# discarding plugin-reported errors.
+		my $run = 'use ' . $plugins[$int] . ';' . "\n" . '%returned=' . $plugins[$int] . '->plugin(\%opts, \%args);';
+
+		#run it
+		my $ran = eval($run);
+
+		#If we did not get a boolean true, then it failed
+		if ( !$ran ) {
+			$self->{error}       = 41;
+			$self->{errorString} = 'Executing the plugin "' . $plugins[$int] . '" failed. $run="' . $run . '"';
+			$self->warn;
+			return undef;
+		}
+
+		#it errored...
+		if ( $returned{error} ) {
+			$self->{error} = 45;
+			$self->{errorString}
+				= 'The plugin returned a error. $returned{error}="'
+				. $returned{error} . '" '
+				. '$returned{errorString}="'
+				. $returned{errorString} . '"';
+			$self->warn;
+			return undef;
+		} ## end if ( $returned{error} )
+
+		$int++;
+	} ## end while ( defined( $plugins[$int] ) )
+
+	return 1;
+} ## end sub plugin
+
+=head2 removeUserFromGroups
+
+This removes a user from any group in LDAP they are a member of.
+
+No checks are made to see if the user exists or not.
+
+    $pt->removeUserFromGroups('someUser');
+
+=cut
+
+sub removeUserFromGroups {
+	my $self = $_[0];
+	my $user = $_[1];
+
+	$self->errorblank;
+
+	#make sure a group if specifed
+	if ( !defined($user) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	#search and get the first entry
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{groupbase},
+		filter => '(&(objectClass=posixGroup) (memberUid=' . escape_filter_value($user) . '))'
+	);
+	my $entry = $mesg->pop_entry;
+
+	#no groups with this user in them were found
+	if ( !defined($entry) ) {
+		return 1;
+	}
+
+	#exit it
+	my $loop = 1;
+	while ($loop) {
+		#remove the memberUid attribute that is equal to the user in question and update it
+		$entry->delete( 'memberUid' => $user );
+		my $mesg2 = $entry->update($ldap);
+		#handles any errors
+		if ( $mesg2->{errorMessage} ne '' ) {
+			$self->{error} = 25;
+			$self->{errorString}
+				= 'Deleting memberUid='
+				. $user
+				. ' from the entry "'
+				. $entry->dn
+				. '" failed. $mesg2->{errorMessage}="'
+				. $mesg2->{errorMessage} . '"';
+			$self->warn;
+			return undef;
+		} ## end if ( $mesg2->{errorMessage} ne '' )
+
+		#get the next entry
+		$entry = $mesg->pop_entry;
+		#if the next entry is not defined, there are no more so we exit the loop
+		if ( !defined($entry) ) {
+			$loop = 0;
+		}
+	} ## end while ($loop)
+
+	return 1;
+} ## end sub removeUserFromGroups
+
+=head2 netgroupbaseConfigured
+
+Returns true if a non-empty C<netgroupbase> is set in the configuration,
+false otherwise.  Use this to guard UI elements before calling any netgroup
+method.
+
+    if ( $pt->netgroupbaseConfigured ) { ... }
+
+=cut
+
+sub netgroupbaseConfigured {
+	my $self = $_[0];
+	return ( defined( $self->{ini}->{''}->{netgroupbase} ) && $self->{ini}->{''}->{netgroupbase} ne '' )
+		? 1
+		: 0;
+}
+
+=head2 addNetgroup
+
+Creates a new nisNetgroup entry in LDAP.
+
+=head3 args hash
+
+=head4 group
+
+The netgroup name to create. Required.
+
+=head4 triples
+
+An optional arrayref of nisNetgroupTriple strings, e.g. C<["(host,user,domain)"]>.
+
+=head4 members
+
+An optional arrayref of memberNisNetgroup names.
+
+=head4 description
+
+An optional description string.
+
+    $pt->addNetgroup({ group => 'someNetgroup', triples => ['(,,example.com)'] });
+
+=cut
+
+sub addNetgroup {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{group} ) ) {
+		$self->{error}       = 67;
+		$self->{errorString} = 'No netgroup name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( $self->{ini}->{''}->{netgroupbase} eq '' ) {
+		$self->{error}       = 66;
+		$self->{errorString} = 'netgroupbase not configured';
+		$self->warn;
+		return undef;
+	}
+
+	my @triples = defined( $args{triples} ) ? @{ $args{triples} } : ();
+	my @members = defined( $args{members} ) ? @{ $args{members} } : ();
+
+	# validate each triple before building the entry
+	for my $triple (@triples) {
+		if ( $triple !~ /^\([^,]*,[^,]*,[^,]*\)$/ ) {
+			$self->{error} = 12;
+			$self->{errorString}
+				= 'triple "' . $triple . '" is not a valid nisNetgroupTriple; expected (hostname,username,domainname)';
+			$self->warn;
+			return undef;
+		}
+	}
+
+	# builds the nisNetgroup entry
+	my $entry = Net::LDAP::Entry->new;
+	$entry->dn( 'cn=' . $args{group} . ',' . $self->{ini}->{''}->{netgroupbase} );
+	$entry->add(
+		objectClass => [ 'nisNetgroup', 'top' ],
+		cn          => [ $args{group} ],
+	);
+	for my $triple (@triples) {
+		$entry->add( nisNetgroupTriple => [$triple] );
+	}
+	for my $member (@members) {
+		$entry->add( memberNisNetgroup => [$member] );
+	}
+	if ( defined( $args{description} ) && $args{description} ne '' ) {
+		$entry->add( description => [ $args{description} ] );
+	}
+
+	my $ldap     = $self->connect();
+	my $add_mesg = $ldap->add($entry);
+	if ( $add_mesg->code ) {
+		$self->{error}       = 19;
+		$self->{errorString} = 'Adding netgroup entry failed: ' . $add_mesg->error;
+		$self->warn;
+		return undef;
+	}
+
+	return 1;
+} ## end sub addNetgroup
+
+=head2 deleteNetgroup
+
+Deletes a nisNetgroup entry from LDAP.
+
+=head3 args hash
+
+=head4 group
+
+The netgroup name to delete. Required.
+
+    $pt->deleteNetgroup({ group => 'someNetgroup' });
+
+=cut
+
+sub deleteNetgroup {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{group} ) ) {
+		$self->{error}       = 67;
+		$self->{errorString} = 'No netgroup name specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{netgroupbase},
+		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
+	);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error}       = 27;
+		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	my $entry = $mesg->pop_entry;
+	if ( !defined($entry) ) {
+		$self->{error}       = 15;
+		$self->{errorString} = 'Netgroup not found: ' . $args{group};
+		$self->warn;
+		return undef;
+	}
+
+	my $del_mesg = $ldap->delete( $entry->dn );
+	if ( $del_mesg->code ) {
+		$self->{error}       = 16;
+		$self->{errorString} = 'Deleting netgroup "' . $args{group} . '" failed: ' . $del_mesg->error;
+		$self->warn;
+		return undef;
+	}
+
+	return 1;
+} ## end sub deleteNetgroup
+
+=head2 getNetgroups
+
+Returns an arrayref of all nisNetgroup Net::LDAP::Entry objects found under
+the configured netgroupbase.
+
+Returns an empty arrayref if none exist.
+
+    my $netgroups = $pt->getNetgroups;
+
+=cut
+
+sub getNetgroups {
+	my $self = $_[0];
+
+	$self->errorblank;
+
+	my $ldap = $self->connect();
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{netgroupbase},
+		filter => '(objectClass=nisNetgroup)'
+	);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error} = 27;
+		$self->{errorString}
+			= 'Fetching nisNetgroup objects under "'
+			. $self->{ini}->{''}->{netgroupbase}
+			. '" failed: '
+			. $mesg->{errorMessage};
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg->{errorMessage} ne '' )
+
+	my @entries;
+	my $entry = $mesg->pop_entry;
+	while ( defined($entry) ) {
+		push @entries, $entry;
+		$entry = $mesg->pop_entry;
+	}
+
+	return \@entries;
+} ## end sub getNetgroups
+
+=head2 getNetgroupEntry
+
+Returns a single Net::LDAP::Entry for the named nisNetgroup.
+
+=head3 args hash
+
+=head4 group
+
+The netgroup name to look up. Required.
+
+    my $entry = $pt->getNetgroupEntry({ group => 'someNetgroup' });
+
+=cut
+
+sub getNetgroupEntry {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{group} ) ) {
+		$self->{error}       = 67;
+		$self->{errorString} = 'No netgroup name specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{netgroupbase},
+		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
+	);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error}       = 27;
+		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	my $entry = $mesg->pop_entry;
+	if ( !defined($entry) ) {
+		$self->{error}       = 15;
+		$self->{errorString} = 'Netgroup not found: ' . $args{group};
+		$self->warn;
+		return undef;
+	}
+
+	return $entry;
+} ## end sub getNetgroupEntry
+
+=head2 netgroupDescriptionChange
+
+Sets or clears the description attribute on a nisNetgroup entry.
+Pass an empty string or omit description to clear.
+
+=head3 args hash
+
+=head4 group
+
+The netgroup name to act on. Required.
+
+=head4 description
+
+The new description. Pass an empty string to clear.
+
+    $pt->netgroupDescriptionChange({ group => 'someNetgroup', description => 'A description' });
+
+=cut
+
+sub netgroupDescriptionChange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{group} ) ) {
+		$self->{error}       = 67;
+		$self->{errorString} = 'No netgroup name specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{netgroupbase},
+		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
+	);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error}       = 27;
+		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	my $entry = $mesg->pop_entry;
+	if ( !defined($entry) ) {
+		$self->{error}       = 15;
+		$self->{errorString} = 'Netgroup not found: ' . $args{group};
+		$self->warn;
+		return undef;
+	}
+
+	my $new_desc = $args{description} // '';
+	if ( $new_desc eq '' ) {
+		$entry->delete('description');
+	} else {
+		$entry->replace( description => $new_desc );
+	}
+
+	my $update = $entry->update($ldap);
+	if ( $update->code ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Updating description on "' . $entry->dn . '" failed: ' . $update->error;
+		$self->warn;
+		return undef;
+	}
+
+	return 1;
+} ## end sub netgroupDescriptionChange
+
+=head2 netgroupTripleAdd
+
+Adds a nisNetgroupTriple value to a nisNetgroup entry.
+
+=head3 args hash
+
+=head4 group
+
+The netgroup name to act on. Required.
+
+=head4 triple
+
+The triple string to add, e.g. C<"(host,user,domain)">. Required.
+
+    $pt->netgroupTripleAdd({ group => 'someNetgroup', triple => '(,,example.com)' });
+
+=cut
+
+sub netgroupTripleAdd {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{group} ) ) {
+		$self->{error}       = 67;
+		$self->{errorString} = 'No netgroup name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{triple} ) ) {
+		$self->{error}       = 68;
+		$self->{errorString} = 'No triple specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{netgroupbase},
+		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
+	);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error}       = 27;
+		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	my $entry = $mesg->pop_entry;
+	if ( !defined($entry) ) {
+		$self->{error}       = 15;
+		$self->{errorString} = 'Netgroup not found: ' . $args{group};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->add( nisNetgroupTriple => $args{triple} );
+
+	my $update = $entry->update($ldap);
+	if ( $update->code ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Adding triple to "' . $entry->dn . '" failed: ' . $update->error;
+		$self->warn;
+		return undef;
+	}
+
+	return 1;
+} ## end sub netgroupTripleAdd
+
+=head2 netgroupTripleRemove
+
+Removes a nisNetgroupTriple value from a nisNetgroup entry.
+
+=head3 args hash
+
+=head4 group
+
+The netgroup name to act on. Required.
+
+=head4 triple
+
+The triple string to remove. Required.
+
+    $pt->netgroupTripleRemove({ group => 'someNetgroup', triple => '(,,example.com)' });
+
+=cut
+
+sub netgroupTripleRemove {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{group} ) ) {
+		$self->{error}       = 67;
+		$self->{errorString} = 'No netgroup name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{triple} ) ) {
+		$self->{error}       = 68;
+		$self->{errorString} = 'No triple specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{netgroupbase},
+		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
+	);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error}       = 27;
+		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	my $entry = $mesg->pop_entry;
+	if ( !defined($entry) ) {
+		$self->{error}       = 15;
+		$self->{errorString} = 'Netgroup not found: ' . $args{group};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->delete( nisNetgroupTriple => [ $args{triple} ] );
+
+	my $update = $entry->update($ldap);
+	if ( $update->code ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Removing triple from "' . $entry->dn . '" failed: ' . $update->error;
+		$self->warn;
+		return undef;
+	}
+
+	return 1;
+} ## end sub netgroupTripleRemove
+
+=head2 netgroupMemberAdd
+
+Adds a memberNisNetgroup value to a nisNetgroup entry.
+
+=head3 args hash
+
+=head4 group
+
+The netgroup name to act on. Required.
+
+=head4 member
+
+The netgroup name to add as a member. Required.
+
+    $pt->netgroupMemberAdd({ group => 'someNetgroup', member => 'otherNetgroup' });
+
+=cut
+
+sub netgroupMemberAdd {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{group} ) ) {
+		$self->{error}       = 67;
+		$self->{errorString} = 'No netgroup name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{member} ) ) {
+		$self->{error}       = 69;
+		$self->{errorString} = 'No member specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{netgroupbase},
+		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
+	);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error}       = 27;
+		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	my $entry = $mesg->pop_entry;
+	if ( !defined($entry) ) {
+		$self->{error}       = 15;
+		$self->{errorString} = 'Netgroup not found: ' . $args{group};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->add( memberNisNetgroup => $args{member} );
+
+	my $update = $entry->update($ldap);
+	if ( $update->code ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Adding member to "' . $entry->dn . '" failed: ' . $update->error;
+		$self->warn;
+		return undef;
+	}
+
+	return 1;
+} ## end sub netgroupMemberAdd
+
+=head2 netgroupMemberRemove
+
+Removes a memberNisNetgroup value from a nisNetgroup entry.
+
+=head3 args hash
+
+=head4 group
+
+The netgroup name to act on. Required.
+
+=head4 member
+
+The netgroup name to remove. Required.
+
+    $pt->netgroupMemberRemove({ group => 'someNetgroup', member => 'otherNetgroup' });
+
+=cut
+
+sub netgroupMemberRemove {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{group} ) ) {
+		$self->{error}       = 67;
+		$self->{errorString} = 'No netgroup name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{member} ) ) {
+		$self->{error}       = 69;
+		$self->{errorString} = 'No member specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{netgroupbase},
+		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
+	);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error}       = 27;
+		$self->{errorString} = 'Searching for netgroup "' . $args{group} . '" failed: ' . $mesg->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	my $entry = $mesg->pop_entry;
+	if ( !defined($entry) ) {
+		$self->{error}       = 15;
+		$self->{errorString} = 'Netgroup not found: ' . $args{group};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->delete( memberNisNetgroup => [ $args{member} ] );
+
+	my $update = $entry->update($ldap);
+	if ( $update->code ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Removing member from "' . $entry->dn . '" failed: ' . $update->error;
+		$self->warn;
+		return undef;
+	}
+
+	return 1;
+} ## end sub netgroupMemberRemove
+
+=head2 readConfig
+
+This reads the specified config.
+
+    #reads the default config
+    $pt->readConfig();
+
+    #reads the config '/some/config'
+    $pt->readConfig('/some/config');
+
+=cut
+
+sub readConfig {
+	my $self   = $_[0];
+	my $config = $_[1];
+
+	$self->errorblank;
+
+	#if it is not defined, use the default one
+	if ( !defined($config) ) {
+		$config = xdg_config_home() . '/plugtoolsrc';
+	}
+
+	#reads the config
+	my $ini = ReadINI($config);
+
+	#errors if it is not defined... meaning it errored
+	if ( !defined($ini) ) {
+		$self->{error}       = 1;
+		$self->{errorString} = 'Failed to read the config';
+		$self->warn;
+		return undef;
+	}
+
+	#puts together a array to check for the required ones
+	my @required;
+	push( @required, 'bind' );
+	push( @required, 'pass' );
+	push( @required, 'userbase' );
+	push( @required, 'groupbase' );
+
+	#make sure they are all defined
+	my $int = 0;
+	while ( defined( $required[$int] ) ) {
+		#error if it is not defined
+		if ( !defined( $ini->{''}->{ $required[$int] } ) ) {
+			$self->{error} = 2;
+			$self->{errorString}
+				= 'The required variable "' . $required[$int] . '" is not defined in the config, "' . $config . '",';
+			$self->warn;
+			return undef;
+		}
+
+		$int++;
+	} ## end while ( defined( $required[$int] ) )
+
+	#define the defaults if they are not defined
+	if ( !defined( $ini->{''}->{UIDstart} ) ) {
+		$ini->{''}->{UIDstart} = '1001';
+	}
+	if ( !defined( $ini->{''}->{GIDstart} ) ) {
+		$ini->{''}->{GIDstart} = '1001';
+	}
+	if ( !defined( $ini->{''}->{defaultShell} ) ) {
+		$ini->{''}->{defaultShell} = '/bin/tcsh';
+	}
+	if ( !defined( $ini->{''}->{HOMEproto} ) ) {
+		$ini->{''}->{HOMEproto} = '/home/%%USERNAME%%/';
+	}
+	if ( !defined( $ini->{''}->{skeletonHome} ) ) {
+		$ini->{''}->{skeletonHome} = '/etc/skel/';
+	}
+	if ( !defined( $ini->{''}->{chmodValue} ) ) {
+		$ini->{''}->{chmodValue} = '640';
+	}
+	if ( !defined( $ini->{''}->{chmodHome} ) ) {
+		$ini->{''}->{chmodHome} = '1';
+	}
+	if ( !defined( $ini->{''}->{chownHome} ) ) {
+		$ini->{''}->{chownHome} = '1';
+	}
+	if ( !defined( $ini->{''}->{createHome} ) ) {
+		$ini->{''}->{createHome} = '1';
+	}
+	if ( !defined( $ini->{''}->{groupPrimary} ) ) {
+		$ini->{''}->{groupPrimary} = 'cn';
+	}
+	if ( !defined( $ini->{''}->{userPrimary} ) ) {
+		$ini->{''}->{userPrimary} = 'uid';
+	}
+	if ( !defined( $ini->{''}->{server} ) ) {
+		$ini->{''}->{server} = '127.0.0.1';
+	}
+	if ( !defined( $ini->{''}->{port} ) ) {
+		$ini->{''}->{port} = '389';
+	}
+	if ( !defined( $ini->{''}->{TLSverify} ) ) {
+		$ini->{''}->{TLSverify} = 'none';
+	}
+	if ( !defined( $ini->{''}->{SSLversion} ) ) {
+		$ini->{''}->{SSLversion} = 'tlsv1';
+	}
+	if ( !defined( $ini->{''}->{SSLciphers} ) ) {
+		$ini->{''}->{SSLciphers} = 'ALL';
+	}
+	if ( !defined( $ini->{''}->{removeHome} ) ) {
+		$ini->{''}->{removeHome} = '0';
+	}
+	if ( !defined( $ini->{''}->{removeGroup} ) ) {
+		$ini->{''}->{removeGroup} = '1';
+	}
+	if ( !defined( $ini->{''}->{userUpdate} ) ) {
+		$ini->{''}->{userUpdate} = '1';
+	}
+	if ( !defined( $ini->{''}->{netgroupbase} ) ) {
+		$ini->{''}->{netgroupbase} = '';
+	}
+	if ( !defined( $ini->{''}->{NSScheck} ) ) {
+		$ini->{''}->{NSScheck} = 1;
+	}
+
+	#if we get here, the ini is good... so we save it
+	$self->{ini} = $ini;
+
+	return 1;
+} ## end sub readConfig
+
+=head2 userGECOSchange
+
+This changes the UID for a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 gecos
+
+The GECOS to change this user to.
+
+=head4 dump
+
+Call the dump method on the group afterwards.
+
+    $pt->userGECOSchange({
+                          user=>'someUser',
+                          gecos=>'whatever',
+                          });
+
+=cut
+
+sub userGECOSchange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	#error if we don't have a group name
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#error if no user has been specified
+	if ( !defined( $args{gecos} ) ) {
+		$self->{error}       = 33;
+		$self->{errorString} = 'No GECOS specified';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exists';
+		$self->warn;
+		return undef;
+	}
+	my $gecos = $entry->get_value('gecos');
+
+	$entry->delete( gecos => $gecos );
+	$entry->add( gecos => $args{gecos} );
+
+	#call a plugin if needed
+	if ( defined( $self->{ini}->{''}->{pluginUserGECOSchange} ) ) {
+		$self->plugin(
+			{
+				ldap  => $ldap,
+				entry => $entry,
+				do    => 'pluginUserGECOSchange',
+			},
+			\%args
+		);
+		return undef if $self->error;
+	} ## end if ( defined( $self->{ini}->{''}->{pluginUserGECOSchange...}))
+
+	#update the entry
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Changing the GECOS to "'
+			. $args{gecos}
+			. '" from "'
+			. $gecos
+			. '" for  "'
+			. $entry->dn
+			. '" failed. $mesg2->{errorMessage}="'
+			. $mesg2->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	#dump the entry if asked
+	if ( $args{dump} ) {
+		$entry->dump;
+	}
+
+	return 1;
+} ## end sub userGECOSchange
+
+=head2 userShellChange
+
+This changes the shell for a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 shell
+
+The shell to change this user to.
+
+=head4 dump
+
+Call the dump method on the group afterwards.
+
+    $pt->userShellChange({
+                          user=>'someUser',
+                          shell=>'/bin/tcsh',
+                          });
+
+=cut
+
+sub userShellChange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	#error if we don't have a group name
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#error if no user has been specified
+	if ( !defined( $args{shell} ) ) {
+		$self->{error}       = 47;
+		$self->{errorString} = 'No shell specified';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exists';
+		$self->warn;
+		return undef;
+	}
+	my $shell = $entry->get_value('loginShell');
+
+	$entry->delete( loginShell => $shell );
+	$entry->add( loginShell => $args{shell} );
+
+	#call a plugin if needed
+	if ( defined( $self->{ini}->{''}->{pluginUserShellChange} ) ) {
+		$self->plugin(
+			{
+				ldap  => $ldap,
+				entry => $entry,
+				do    => 'pluginUserShellChange',
+			},
+			\%args
+		);
+		return undef if $self->error;
+	} ## end if ( defined( $self->{ini}->{''}->{pluginUserShellChange...}))
+
+	#update the entry
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Changing the Shell to "'
+			. $args{shell}
+			. '" from "'
+			. $shell
+			. '" for  "'
+			. $entry->dn
+			. '" failed. $mesg2->{errorMessage}="'
+			. $mesg2->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	#dump the entry if asked
+	if ( $args{dump} ) {
+		$entry->dump;
+	}
+
+	return 1;
+} ## end sub userShellChange
+
+=head2 userHomeChange
+
+This changes the home directory for a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 home
+
+What to change the home directory to.
+
+=head4 dump
+
+Call the dump method on the group afterwards.
+
+    $pt->userShellChange({
+                          user=>'someUser',
+                          home=>'/home/foo',
+                          });
+
+=cut
+
+sub userHomeChange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	#error if no user has been specified
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#error if no home directory has been specified
+	if ( !defined( $args{home} ) ) {
+		$self->{error}       = 48;
+		$self->{errorString} = 'No home directory specified';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exists';
+		$self->warn;
+		return undef;
+	}
+	my $dir = $entry->get_value('homeDirectory');
+
+	$entry->delete( homeDirectory => $dir );
+	$entry->add( homeDirectory => $args{home} );
+
+	#call a plugin if needed
+	if ( defined( $self->{ini}->{''}->{pluginUserHomeChange} ) ) {
+		$self->plugin(
+			{
+				ldap  => $ldap,
+				entry => $entry,
+				do    => 'pluginUserHomeChange',
+			},
+			\%args
+		);
+		return undef if $self->error;
+	} ## end if ( defined( $self->{ini}->{''}->{pluginUserHomeChange...}))
+
+	#update the entry
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Changing the home directory to "'
+			. $args{home}
+			. '" from "'
+			. $dir
+			. '" for "'
+			. $entry->dn
+			. '" failed. $mesg2->{errorMessage}="'
+			. $mesg2->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	#dump the entry if asked
+	if ( $args{dump} ) {
+		$entry->dump;
+	}
+
+	return 1;
+} ## end sub userHomeChange
+
+=head2 userHasPassword
+
+Returns true (1) if the user's LDAP entry has a C<userPassword> attribute set,
+false (0) if it does not, or C<undef> on error.
+
+=head3 args hash
+
+=head4 user
+
+The user to check.
+
+    if ($pt->userHasPassword({ user => 'someUser' })) {
+        print "password is set\n";
+    }
+
+=cut
+
+sub userHasPassword {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	return defined( $entry->get_value('userPassword') ) ? 1 : 0;
+} ## end sub userHasPassword
+
+=head2 userSetPass
+
+This changes the password for a user.
+
+=head3 args hash
+
+=head4 user
+
+This is the user to act on.
+
+=head4 pass
+
+This is the new password to set.
+
+    $pt->userSetPass({
+                      user=>'someUser',
+                      pass=>'whatever',
+                      });
+
+=cut
+
+sub userSetPass {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	#error if we don't have a user name
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#error if we don't have a password
+	if ( !defined( $args{pass} ) ) {
+		$self->{error}       = 35;
+		$self->{errorString} = 'No password specified.';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exists';
+		$self->warn;
+		return undef;
+	}
+
+	#get the DN of the entry we will be changing
+	my $dn = $entry->dn;
+
+	my $mesg2 = $ldap->set_password( user => $dn, newpasswd => $args{pass} );
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 36;
+		$self->{errorString}
+			= 'Setting the password for the user under "'
+			. $self->{ini}->{''}->{userbase} . '"'
+			. $mesg2->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	}
+
+	#call a plugin if needed
+	if ( defined( $self->{ini}->{''}->{pluginUserSetPass} ) ) {
+		$self->plugin(
+			{
+				ldap  => $ldap,
+				entry => $entry,
+				do    => 'pluginUserSetPass',
+			},
+			\%args
+		);
+		return undef if $self->error;
+	} else {
+		return 1;
+	}
+
+	#update the entry
+	my $mesg3 = $entry->update($ldap);
+	if ( $mesg3->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Calling the update method on the entry, "'
+			. $entry->dn
+			. '", failed. $mesg3->{errorMessage}="'
+			. $mesg3->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg3->{errorMessage} ne '' )
+
+	return 1;
+} ## end sub userSetPass
+
+=head2 userRemovePassword
+
+Removes the C<userPassword> attribute from a user's LDAP entry entirely.
+This is useful for disabling password-based authentication without deleting
+the account.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+    $pt->userRemovePassword({ user => 'someUser' });
+
+=cut
+
+sub userRemovePassword {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	# Nothing to do if the attribute is not present
+	return 1 unless defined $entry->get_value('userPassword');
+
+	$entry->delete('userPassword');
+
+	my $update = $entry->update($ldap);
+	if ( $update->code ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Removing userPassword from "' . $entry->dn . '" failed: ' . $update->error;
+		$self->warn;
+		return undef;
+	}
+
+	return 1;
+} ## end sub userRemovePassword
+
+=head2 userGIDchange
+
+This changes the UID for a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 gid
+
+The GID to change this user to. This GID must already exist.
+
+=head4 dump
+
+Call the dump method on the group afterwards.
+
+    $pt->userGIDchange({
+                        user=>'someUser',
+                        gid=>'1234',
+                        });
+
+=cut
+
+sub userGIDchange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	#error if we don't have a group name
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#error if no user has been specified
+	if ( !defined( $args{gid} ) ) {
+		$self->{error}       = 28;
+		$self->{errorString} = 'No GID specified';
+		$self->warn;
+		return undef;
+	}
+
+	#make sure the GID is complete numeric
+	if ( !( $args{gid} =~ /^[0123456789]*$/ ) ) {
+		$self->{error}       = 8;
+		$self->{errorString} = 'The specified GID, "' . $args{gid} . '", is not numeric';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exists';
+		$self->warn;
+		return undef;
+	}
+	my $gid = $entry->get_value('gidNumber');
+
+	#check if the target group (by GID) exists in LDAP
+	my $new_grp_mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{groupbase},
+		filter => '(&(objectClass=posixGroup)(gidNumber=' . escape_filter_value( $args{gid} ) . '))',
+	);
+	if ( !defined( $new_grp_mesg->pop_entry ) ) {
+		$self->{error}       = 14;
+		$self->{errorString} = 'The group specified by GID "' . $args{gid} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$entry->delete( gidNumber => $gid );
+	$entry->add( gidNumber => $args{gid} );
+
+	#call a plugin if needed
+	if ( defined( $self->{ini}->{''}->{pluginUserGIDchange} ) ) {
+		$self->plugin(
+			{
+				ldap  => $ldap,
+				entry => $entry,
+				do    => 'pluginUserGIDchange',
+			},
+			\%args
+		);
+		return undef if $self->error;
+	} ## end if ( defined( $self->{ini}->{''}->{pluginUserGIDchange...}))
+
+	#update the entry
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 29;
+		$self->{errorString}
+			= 'Changing the GID to "'
+			. $args{gid}
+			. '" from "'
+			. $gid
+			. '" for  "'
+			. $entry->dn
+			. '" failed. $mesg2->{errorMessage}="'
+			. $mesg2->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	#dump the entry if asked
+	if ( $args{dump} ) {
+		$entry->dump;
+	}
+
+	return 1;
+} ## end sub userGIDchange
+
+=head2 userUIDchange
+
+This changes the UID for a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 uid
+
+The UID to change this user to.
+
+=head4 dump
+
+Call the dump method on the group afterwards.
+
+    $pt->userUIDchange({
+                        user=>'someUser',
+                        uid=>'1234',
+                        });
+
+=cut
+
+sub userUIDchange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	#error if we don't have a group name
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	#error if no user has been specified
+	if ( !defined( $args{uid} ) ) {
+		$self->{error}       = 30;
+		$self->{errorString} = 'No UID specified';
+		$self->warn;
+		return undef;
+	}
+
+	#make sure the UID is complete numeric
+	if ( !( $args{uid} =~ /^[0123456789]*$/ ) ) {
+		$self->{error}       = 7;
+		$self->{errorString} = 'The specified UID, "' . $args{uid} . '", is not numeric';
+		$self->warn;
+		return undef;
+	}
+
+	#connect to the LDAP server
+	my $ldap = $self->connect();
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exists';
+		$self->warn;
+		return undef;
+	}
+	my $uid = $entry->get_value('uidNumber');
+
+	$entry->delete( uidNumber => $uid );
+	$entry->add( uidNumber => $args{uid} );
+
+	#call a plugin if needed
+	if ( defined( $self->{ini}->{''}->{pluginUserUIDchange} ) ) {
+		$self->plugin(
+			{
+				ldap  => $ldap,
+				entry => $entry,
+				do    => 'pluginUserGIDchange',
+			},
+			\%args
+		);
+		return undef if $self->error;
+	} ## end if ( defined( $self->{ini}->{''}->{pluginUserUIDchange...}))
+
+	#update the entry
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 31;
+		$self->{errorString}
+			= 'Changing the UID to "'
+			. $args{uid}
+			. '" from "'
+			. $uid
+			. '" for  "'
+			. $entry->dn
+			. '" failed. $mesg2->{errorMessage}="'
+			. $mesg2->{errorMessage} . '"';
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	#dump the entry if asked
+	if ( $args{dump} ) {
+		$entry->dump;
+	}
+
+	return 1;
+} ## end sub userUIDchange
+
+=head2 ensureInetOrgPerson
+
+Ensures that a L<Net::LDAP::Entry> has C<inetOrgPerson> (and its required
+ancestor objectClasses C<person> and C<organizationalPerson>) present in its
+C<objectClass> attribute.  If any are missing they are added to the in-memory
+entry.  If C<person> is being added and the entry has no C<sn> value, C<sn>
+is set to C<$user> as a fallback, since C<sn> is a mandatory attribute of the
+C<person> schema.
+
+The entry is B<not> written back to LDAP by this method - call
+C<< $entry->update($ldap) >> afterwards as usual.
+
+=head3 args
+
+=head4 entry
+
+A L<Net::LDAP::Entry> object for the user, as returned by an LDAP search.
+
+=head4 user
+
+The uid string for the user.  Used as the fallback C<sn> value if one needs
+to be added.
+
+    my $entry = $mesg->pop_entry;
+    $pt->ensureInetOrgPerson( $entry, 'jsmith' );
+    $entry->add( title => 'Engineer' );
+    $entry->update($ldap);
+
+=cut
+
+sub ensureInetOrgPerson {
+	my ( $self, $entry, $user ) = @_;
+	my @oc     = $entry->get_value('objectClass');
+	my %oc_map = map { lc($_) => 1 } @oc;
+	my @to_add;
+	push @to_add, 'person'               unless $oc_map{person};
+	push @to_add, 'organizationalPerson' unless $oc_map{organizationalperson};
+	push @to_add, 'inetOrgPerson'        unless $oc_map{inetorgperson};
+	if (@to_add) {
+		$entry->add( objectClass => \@to_add );
+		unless ( $entry->get_value('sn') ) {
+			$entry->add( sn => $user );
+		}
+	}
+} ## end sub ensureInetOrgPerson
+
+=head2 userTitleChange
+
+Change the title (job title) for a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 title
+
+The new title value.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userTitleChange({ user => 'someUser', title => 'Senior Engineer' });
+
+=cut
+
+sub userTitleChange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{title} ) ) {
+		$self->{error}       = 52;
+		$self->{errorString} = 'No title specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$self->ensureInetOrgPerson( $entry, $args{user} );
+	my $old = $entry->get_value('title');
+	$entry->delete( title => [$old] ) if defined $old;
+	$entry->add( title => $args{title} );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Changing title to "' . $args{title} . '" for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userTitleChange
+
+=head2 userRoomNumberChange
+
+Change the roomNumber for a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 roomNumber
+
+The new room number value.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userRoomNumberChange({ user => 'someUser', roomNumber => '4B-12' });
+
+=cut
+
+sub userRoomNumberChange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{roomNumber} ) ) {
+		$self->{error}       = 53;
+		$self->{errorString} = 'No roomNumber specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$self->ensureInetOrgPerson( $entry, $args{user} );
+	my $old = $entry->get_value('roomNumber');
+	$entry->delete( roomNumber => [$old] ) if defined $old;
+	$entry->add( roomNumber => $args{roomNumber} );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Changing roomNumber to "'
+			. $args{roomNumber}
+			. '" for "'
+			. $entry->dn
+			. '" failed: '
+			. $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userRoomNumberChange
+
+=head2 userEmployeeNumberChange
+
+Change the employeeNumber for a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 employeeNumber
+
+The new employee number value.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userEmployeeNumberChange({ user => 'someUser', employeeNumber => 'E-1042' });
+
+=cut
+
+sub userEmployeeNumberChange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{employeeNumber} ) ) {
+		$self->{error}       = 54;
+		$self->{errorString} = 'No employeeNumber specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$self->ensureInetOrgPerson( $entry, $args{user} );
+	my $old = $entry->get_value('employeeNumber');
+	$entry->delete( employeeNumber => [$old] ) if defined $old;
+	$entry->add( employeeNumber => $args{employeeNumber} );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Changing employeeNumber to "'
+			. $args{employeeNumber}
+			. '" for "'
+			. $entry->dn
+			. '" failed: '
+			. $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userEmployeeNumberChange
+
+=head2 userEmployeeTypeChange
+
+Change the employeeType for a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 employeeType
+
+The new employee type value (e.g. 'staff', 'contractor').
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userEmployeeTypeChange({ user => 'someUser', employeeType => 'contractor' });
+
+=cut
+
+sub userEmployeeTypeChange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{employeeType} ) ) {
+		$self->{error}       = 55;
+		$self->{errorString} = 'No employeeType specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$self->ensureInetOrgPerson( $entry, $args{user} );
+	my $old = $entry->get_value('employeeType');
+	$entry->delete( employeeType => [$old] ) if defined $old;
+	$entry->add( employeeType => $args{employeeType} );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Changing employeeType to "'
+			. $args{employeeType}
+			. '" for "'
+			. $entry->dn
+			. '" failed: '
+			. $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userEmployeeTypeChange
+
+=head2 userMailAdd
+
+Add an email address to a user. Multiple values are supported.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 mail
+
+The email address to add.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userMailAdd({ user => 'someUser', mail => 'user@example.com' });
+
+=cut
+
+sub userMailAdd {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{mail} ) ) {
+		$self->{error}       = 49;
+		$self->{errorString} = 'No mail address specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$self->ensureInetOrgPerson( $entry, $args{user} );
+	$entry->add( mail => $args{mail} );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Adding mail "' . $args{mail} . '" for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userMailAdd
+
+=head2 userMailRemove
+
+Remove an email address from a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 mail
+
+The email address to remove.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userMailRemove({ user => 'someUser', mail => 'user@example.com' });
+
+=cut
+
+sub userMailRemove {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{mail} ) ) {
+		$self->{error}       = 49;
+		$self->{errorString} = 'No mail address specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$entry->delete( mail => [ $args{mail} ] );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Removing mail "' . $args{mail} . '" for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userMailRemove
+
+=head2 userTelephoneNumberAdd
+
+Add a telephone number to a user. Multiple values are supported.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 telephoneNumber
+
+The telephone number to add.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userTelephoneNumberAdd({ user => 'someUser', telephoneNumber => '+1 555 000 1234' });
+
+=cut
+
+sub userTelephoneNumberAdd {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{telephoneNumber} ) ) {
+		$self->{error}       = 50;
+		$self->{errorString} = 'No telephoneNumber specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$self->ensureInetOrgPerson( $entry, $args{user} );
+	$entry->add( telephoneNumber => $args{telephoneNumber} );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Adding telephoneNumber "'
+			. $args{telephoneNumber}
+			. '" for "'
+			. $entry->dn
+			. '" failed: '
+			. $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userTelephoneNumberAdd
+
+=head2 userTelephoneNumberRemove
+
+Remove a telephone number from a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 telephoneNumber
+
+The telephone number to remove.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userTelephoneNumberRemove({ user => 'someUser', telephoneNumber => '+1 555 000 1234' });
+
+=cut
+
+sub userTelephoneNumberRemove {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{telephoneNumber} ) ) {
+		$self->{error}       = 50;
+		$self->{errorString} = 'No telephoneNumber specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$entry->delete( telephoneNumber => [ $args{telephoneNumber} ] );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Removing telephoneNumber "'
+			. $args{telephoneNumber}
+			. '" for "'
+			. $entry->dn
+			. '" failed: '
+			. $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userTelephoneNumberRemove
+
+=head2 userMobileAdd
+
+Add a mobile number to a user. Multiple values are supported.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 mobile
+
+The mobile number to add.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userMobileAdd({ user => 'someUser', mobile => '+1 555 000 5678' });
+
+=cut
+
+sub userMobileAdd {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{mobile} ) ) {
+		$self->{error}       = 51;
+		$self->{errorString} = 'No mobile number specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$self->ensureInetOrgPerson( $entry, $args{user} );
+	$entry->add( mobile => $args{mobile} );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Adding mobile "' . $args{mobile} . '" for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userMobileAdd
+
+=head2 userMobileRemove
+
+Remove a mobile number from a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 mobile
+
+The mobile number to remove.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userMobileRemove({ user => 'someUser', mobile => '+1 555 000 5678' });
+
+=cut
+
+sub userMobileRemove {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{mobile} ) ) {
+		$self->{error}       = 51;
+		$self->{errorString} = 'No mobile number specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$entry->delete( mobile => [ $args{mobile} ] );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Removing mobile "' . $args{mobile} . '" for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userMobileRemove
+
+=head2 userPreferredLanguageAdd
+
+Add a preferred language to a user. Multiple values are supported.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 preferredLanguage
+
+The language tag to add (e.g. 'en', 'fr', 'de').
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userPreferredLanguageAdd({ user => 'someUser', preferredLanguage => 'en' });
+
+=cut
+
+sub userPreferredLanguageAdd {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{preferredLanguage} ) ) {
+		$self->{error}       = 56;
+		$self->{errorString} = 'No preferredLanguage specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$self->ensureInetOrgPerson( $entry, $args{user} );
+	$entry->add( preferredLanguage => $args{preferredLanguage} );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Adding preferredLanguage "'
+			. $args{preferredLanguage}
+			. '" for "'
+			. $entry->dn
+			. '" failed: '
+			. $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userPreferredLanguageAdd
+
+=head2 userPreferredLanguageRemove
+
+Remove a preferred language from a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 preferredLanguage
+
+The language tag to remove.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userPreferredLanguageRemove({ user => 'someUser', preferredLanguage => 'en' });
+
+=cut
+
+sub userPreferredLanguageRemove {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{preferredLanguage} ) ) {
+		$self->{error}       = 56;
+		$self->{errorString} = 'No preferredLanguage specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$entry->delete( preferredLanguage => [ $args{preferredLanguage} ] );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Removing preferredLanguage "'
+			. $args{preferredLanguage}
+			. '" for "'
+			. $entry->dn
+			. '" failed: '
+			. $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userPreferredLanguageRemove
+
+=head2 userLabeledURIAdd
+
+Add a labeled URI to a user. Multiple values are supported.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 labeledURI
+
+The URI to add (optionally with a label, e.g. 'https://example.com My Page').
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userLabeledURIAdd({ user => 'someUser', labeledURI => 'https://example.com My Page' });
+
+=cut
+
+sub userLabeledURIAdd {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{labeledURI} ) ) {
+		$self->{error}       = 57;
+		$self->{errorString} = 'No labeledURI specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$self->ensureInetOrgPerson( $entry, $args{user} );
+	$entry->add( labeledURI => $args{labeledURI} );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Adding labeledURI "'
+			. $args{labeledURI}
+			. '" for "'
+			. $entry->dn
+			. '" failed: '
+			. $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userLabeledURIAdd
+
+=head2 userLabeledURIRemove
+
+Remove a labeled URI from a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 labeledURI
+
+The URI value to remove (must match exactly as stored).
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userLabeledURIRemove({ user => 'someUser', labeledURI => 'https://example.com My Page' });
+
+=cut
+
+sub userLabeledURIRemove {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{labeledURI} ) ) {
+		$self->{error}       = 57;
+		$self->{errorString} = 'No labeledURI specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$entry->delete( labeledURI => [ $args{labeledURI} ] );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Removing labeledURI "'
+			. $args{labeledURI}
+			. '" for "'
+			. $entry->dn
+			. '" failed: '
+			. $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userLabeledURIRemove
+
+=head2 userSNchange
+
+Change the surname (C<sn>) for a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 sn
+
+The new surname value.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userSNchange({ user => 'jsmith', sn => 'Smith' });
+
+=cut
+
+sub userSNchange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{sn} ) ) {
+		$self->{error}       = 58;
+		$self->{errorString} = 'No sn specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$self->ensureInetOrgPerson( $entry, $args{user} );
+	my $old = $entry->get_value('sn');
+	$entry->delete( sn => [$old] ) if defined $old;
+	$entry->add( sn => $args{sn} );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Changing sn to "' . $args{sn} . '" for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userSNchange
+
+=head2 userGivenNameChange
+
+Change the given name (C<givenName>) for a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 givenName
+
+The new given name value.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userGivenNameChange({ user => 'jsmith', givenName => 'John' });
+
+=cut
+
+sub userGivenNameChange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{givenName} ) ) {
+		$self->{error}       = 59;
+		$self->{errorString} = 'No givenName specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$self->ensureInetOrgPerson( $entry, $args{user} );
+	my $old = $entry->get_value('givenName');
+	$entry->delete( givenName => [$old] ) if defined $old;
+	$entry->add( givenName => $args{givenName} );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Changing givenName to "'
+			. $args{givenName}
+			. '" for "'
+			. $entry->dn
+			. '" failed: '
+			. $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userGivenNameChange
+
+=head2 userDisplayNameChange
+
+Change the display name (C<displayName>) for a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 displayName
+
+The new display name value.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userDisplayNameChange({ user => 'jsmith', displayName => 'John Smith' });
+
+=cut
+
+sub userDisplayNameChange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{displayName} ) ) {
+		$self->{error}       = 63;
+		$self->{errorString} = 'No displayName specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$self->ensureInetOrgPerson( $entry, $args{user} );
+	my $old = $entry->get_value('displayName');
+	$entry->delete( displayName => [$old] ) if defined $old;
+	$entry->add( displayName => $args{displayName} );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Changing displayName to "'
+			. $args{displayName}
+			. '" for "'
+			. $entry->dn
+			. '" failed: '
+			. $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	} ## end if ( $mesg2->{errorMessage} ne '' )
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userDisplayNameChange
+
+=head2 userHomePostalAddressChange
+
+Change the home postal address (C<homePostalAddress>) for a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 homePostalAddress
+
+The new home postal address value.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userHomePostalAddressChange({ user => 'jsmith', homePostalAddress => '123 Main St$Springfield$IL 62701$USA' });
+
+=cut
+
+sub userHomePostalAddressChange {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{homePostalAddress} ) ) {
+		$self->{error}       = 62;
+		$self->{errorString} = 'No homePostalAddress specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$self->ensureInetOrgPerson( $entry, $args{user} );
+	my $old = $entry->get_value('homePostalAddress');
+	$entry->delete( homePostalAddress => [$old] ) if defined $old;
+	$entry->add( homePostalAddress => $args{homePostalAddress} );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Changing homePostalAddress for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userHomePostalAddressChange
+
+=head2 userDescriptionAdd
+
+Add a description value to a user. Multiple values are supported.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 description
+
+The description string to add.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userDescriptionAdd({ user => 'jsmith', description => 'Linux sysadmin' });
+
+=cut
+
+sub userDescriptionAdd {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{description} ) ) {
+		$self->{error}       = 60;
+		$self->{errorString} = 'No description specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$self->ensureInetOrgPerson( $entry, $args{user} );
+	$entry->add( description => $args{description} );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Adding description for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userDescriptionAdd
+
+=head2 userDescriptionRemove
+
+Remove a description value from a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 description
+
+The description string to remove (must match exactly as stored).
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userDescriptionRemove({ user => 'jsmith', description => 'Linux sysadmin' });
+
+=cut
+
+sub userDescriptionRemove {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{description} ) ) {
+		$self->{error}       = 60;
+		$self->{errorString} = 'No description specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$entry->delete( description => [ $args{description} ] );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Removing description for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userDescriptionRemove
+
+=head2 userPostalAddressAdd
+
+Add a postal address (C<postalAddress>) to a user. Multiple values are supported.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 postalAddress
+
+The postal address string to add.  Use C<$> as the line separator per RFC 4517
+(e.g. C<123 Main St$Springfield$IL 62701$USA>).
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userPostalAddressAdd({ user => 'jsmith', postalAddress => '123 Main St$Springfield$IL 62701$USA' });
+
+=cut
+
+sub userPostalAddressAdd {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{postalAddress} ) ) {
+		$self->{error}       = 61;
+		$self->{errorString} = 'No postalAddress specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$self->ensureInetOrgPerson( $entry, $args{user} );
+	$entry->add( postalAddress => $args{postalAddress} );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Adding postalAddress for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userPostalAddressAdd
+
+=head2 userPostalAddressRemove
+
+Remove a postal address from a user.
+
+=head3 args hash
+
+=head4 user
+
+The user to act on.
+
+=head4 postalAddress
+
+The postal address string to remove (must match exactly as stored).
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userPostalAddressRemove({ user => 'jsmith', postalAddress => '123 Main St$Springfield$IL 62701$USA' });
+
+=cut
+
+sub userPostalAddressRemove {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{postalAddress} ) ) {
+		$self->{error}       = 61;
+		$self->{errorString} = 'No postalAddress specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$entry->delete( postalAddress => [ $args{postalAddress} ] );
+
+	my $mesg2 = $entry->update($ldap);
+	if ( $mesg2->{errorMessage} ne '' ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Removing postalAddress for "' . $entry->dn . '" failed: ' . $mesg2->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userPostalAddressRemove
+
+# Format a Net::LDAP::Entry as a human-readable string for diagnostic output.
+sub _entryToString {
+	my ($entry) = @_;
+	my $out = 'dn: ' . $entry->dn . "\n";
+	for my $attr ( sort $entry->attributes ) {
+		for my $val ( $entry->get_value($attr) ) {
+			$out .= "  $attr: $val\n";
+		}
+	}
+	return $out;
+} ## end sub _entryToString
+
+=head2 userConvertToInetOrgPerson
+
+Converts a user's LDAP entry to use the C<inetOrgPerson> objectClass,
+enabling contact and profile attributes.
+
+Because OpenLDAP does not permit changing the structural objectClass chain of
+an existing entry (C<account> and C<person>/C<inetOrgPerson> are independent
+structural chains), this method performs a B<delete-and-re-add>: the original
+entry is deleted and immediately re-added with the corrected objectClass list.
+
+Specifically it:
+
+=over 4
+
+=item * Removes C<account> from the objectClass list.
+
+=item * Adds C<person>, C<organizationalPerson>, and C<inetOrgPerson>.
+
+=item * Ensures C<sn> is populated (required by C<person>), falling back to
+the uid if unset.
+
+=back
+
+If the delete succeeds but the re-add fails, a full diagnostic dump is printed
+to STDERR and an error is set.  The original entry will need to be restored
+manually or from a backup.
+
+Returns 1 on success.  If the entry already has C<inetOrgPerson> the method
+returns 1 immediately without touching the entry.
+
+=head3 args hash
+
+=head4 user
+
+The user to convert.
+
+=head4 dump
+
+Call the dump method on the resulting entry afterwards.
+
+    $pt->userConvertToInetOrgPerson({ user => 'jsmith' });
+
+=cut
+
+sub userConvertToInetOrgPerson {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	# Already converted — nothing to do
+	my %oc_map = map { lc($_) => 1 } $entry->get_value('objectClass');
+	return 1 if $oc_map{inetorgperson};
+
+	# Snapshot original for diagnostics
+	my $before = _entryToString($entry);
+
+	# Build the new objectClass list: drop account, add inetOrgPerson chain
+	my @new_oc     = grep { lc($_) ne 'account' } $entry->get_value('objectClass');
+	my %new_oc_map = map  { lc($_) => 1 } @new_oc;
+	my @oc_added;
+	for my $oc (qw(top person organizationalPerson inetOrgPerson)) {
+		unless ( $new_oc_map{ lc($oc) } ) {
+			push @new_oc,   $oc;
+			push @oc_added, $oc;
+		}
+	}
+	my $sn_to_add = $entry->get_value('sn') ? undef : $args{user};
+
+	# Build change description for diagnostics
+	my $changes = $oc_map{account} ? "  Remove objectClass: account\n" : '';
+	$changes .= "  Add objectClass: $_\n" for @oc_added;
+	$changes .= "  Add sn: $sn_to_add (fallback — not already set)\n" if defined $sn_to_add;
+
+	# Construct the replacement entry with the same DN and all attributes
+	my $new_entry = Net::LDAP::Entry->new;
+	$new_entry->dn( $entry->dn );
+	for my $attr ( $entry->attributes ) {
+		next if lc($attr) eq 'objectclass';
+		$new_entry->add( $attr => [ $entry->get_value($attr) ] );
+	}
+	$new_entry->add( objectClass => \@new_oc );
+	$new_entry->add( sn          => $sn_to_add ) if defined $sn_to_add;
+
+	my $after = _entryToString($new_entry);
+
+	# Delete the original entry
+	my $del_mesg = $ldap->delete( $entry->dn );
+	if ( $del_mesg->code ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Deleting "' . $entry->dn . '" prior to re-add failed: ' . $del_mesg->error;
+		warn "userConvertToInetOrgPerson diagnostic dump\n"
+			. "=== Original entry ===\n"
+			. $before
+			. "=== Attempted changes ===\n"
+			. $changes
+			. "=== Resulting entry (not written) ===\n"
+			. $after;
+		$self->warn;
+		return undef;
+	} ## end if ( $del_mesg->code )
+
+	# Re-add with the corrected objectClass chain
+	my $add_mesg = $ldap->add($new_entry);
+	if ( $add_mesg->code ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Re-adding "'
+			. $entry->dn
+			. '" as inetOrgPerson failed: '
+			. $add_mesg->error
+			. ' — original entry was deleted and must be restored manually';
+		warn "userConvertToInetOrgPerson diagnostic dump\n"
+			. "=== Original entry (now deleted) ===\n"
+			. $before
+			. "=== Attempted changes ===\n"
+			. $changes
+			. "=== Resulting entry (failed to write) ===\n"
+			. $after;
+		$self->warn;
+		return undef;
+	} ## end if ( $add_mesg->code )
+
+	$new_entry->dump if $args{dump};
+	return 1;
+} ## end sub userConvertToInetOrgPerson
+
+=head2 userCNadd
+
+Add an additional C<cn> value to a user entry.
+
+=head3 args hash
+
+=head4 user
+
+The username (uid) to act on. Required.
+
+=head4 cn
+
+The CN value to add. Required.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userCNadd({ user => 'jsmith', cn => 'John Smith' });
+
+=cut
+
+sub userCNadd {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{cn} ) || $args{cn} eq '' ) {
+		$self->{error}       = 70;
+		$self->{errorString} = 'No CN value specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	$entry->add( cn => $args{cn} );
+
+	my $update = $entry->update($ldap);
+	if ( $update->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Adding cn "' . $args{cn} . '" for "' . $entry->dn . '" failed: ' . $update->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userCNadd
+
+=head2 userCNremove
+
+Remove a C<cn> value from a user entry.  Refuses to remove the last
+remaining value since C<cn> is a MUST attribute of posixAccount.
+
+=head3 args hash
+
+=head4 user
+
+The username (uid) to act on. Required.
+
+=head4 cn
+
+The CN value to remove. Required.
+
+=head4 dump
+
+Call the dump method on the entry afterwards.
+
+    $pt->userCNremove({ user => 'jsmith', cn => 'J Smith' });
+
+=cut
+
+sub userCNremove {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) {
+		%args = %{ $_[1] };
+	}
+
+	$self->errorblank;
+
+	if ( !defined( $args{user} ) ) {
+		$self->{error}       = 5;
+		$self->{errorString} = 'No user name specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !defined( $args{cn} ) || $args{cn} eq '' ) {
+		$self->{error}       = 70;
+		$self->{errorString} = 'No CN value specified';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	if ( !defined($entry) ) {
+		$self->{error}       = 17;
+		$self->{errorString} = 'The user "' . $args{user} . '" does not exist';
+		$self->warn;
+		return undef;
+	}
+
+	my @current = $entry->get_value('cn');
+	if ( @current <= 1 ) {
+		$self->{error}       = 71;
+		$self->{errorString} = 'Cannot remove the last cn value from "' . $args{user} . '"';
+		$self->warn;
+		return undef;
+	}
+
+	$entry->delete( cn => [ $args{cn} ] );
+
+	my $update = $entry->update($ldap);
+	if ( $update->{errorMessage} ne '' ) {
+		$self->{error} = 34;
+		$self->{errorString}
+			= 'Removing cn "' . $args{cn} . '" for "' . $entry->dn . '" failed: ' . $update->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	$entry->dump if $args{dump};
+	return 1;
+} ## end sub userCNremove
+
+1;
+
+=head1 ERROR CODES
+
+Each error code has a short mnemonic flag (used by Error::Helper) shown in
+parentheses after the code number.
+
+Codes 72 and up are used by L<App::Nisaba>, which is a subclass of this.
+
+=head2 1, readConfigFailed
+
+Could not read the configuration file.
+
+=head2 2, missingRequired
+
+Missing required configuration variable or argument.
+
+=head2 3, noFreeUID
+
+Could not locate a free UID.
+
+=head2 4, noFreeGID
+
+Could not locate a free GID.
+
+=head2 5, noUser
+
+No user name specified.
+
+=head2 6, noGroup
+
+No group name specified.
+
+=head2 7, UIDnotNumeric
+
+The specified UID is not numeric.
+
+=head2 8, GIDnotNumeric
+
+The specified GID is not numeric.
+
+=head2 9, userExists
+
+The user already exists.
+
+=head2 10, groupExists
+
+The group already exists.
+
+=head2 11, ldapConnectFailed
+
+Connecting to the LDAP server failed.
+
+=head2 12, posixGroupFailed
+
+Building a posixGroup, posixAccount, or nisNetgroup entry failed (e.g.
+C<groupPrimary>/C<userPrimary> is set to an invalid value, or a supplied
+nisNetgroupTriple is malformed).
+
+=head2 13, ldapBindFailed
+
+Failed to bind to the LDAP server. This includes start_tls failures.
+
+=head2 14, groupNotFound
+
+The group does not exist.
+
+=head2 15, groupNotInLDAP
+
+The group (or netgroup) does not exist in LDAP under the specified base.
+
+=head2 16, groupDeleteFailed
+
+Failed to delete the group or netgroup entry from LDAP.
+
+=head2 17, userNotFound
+
+The user does not exist.
+
+=head2 18, userNotInLDAP
+
+The user does not exist in LDAP under the specified user base.
+
+=head2 19, addEntryFailed
+
+Adding a new LDAP entry failed.
+
+=head2 20, GIDexists
+
+The GID already exists.
+
+=head2 21, createHomeFailed
+
+Failed to create the user's home directory.
+
+=head2 22, skelCopyFailed
+
+Copying the skeleton directory to the home location failed.
+
+=head2 23, chownFailed
+
+Failed to chown the new home directory.
+
+=head2 24, chmodFailed
+
+Failed to chmod the new home directory.
+
+=head2 25, removeMemberFailed
+
+Failed to update an entry when removing a memberUid.
+
+=head2 26, removeHomeFailed
+
+Failed to remove the user's home directory.
+
+=head2 27, fetchGroupsFailed
+
+Failed to fetch a list of posixGroup or nisNetgroup objects from LDAP.
+
+=head2 28, noGID
+
+No GID specified.
+
+=head2 29, updateGIDfailed
+
+Failed to update the entry when changing the GID.
+
+=head2 30, noUID
+
+No UID specified.
+
+=head2 31, updateUIDfailed
+
+Failed to update the entry when changing the UID.
+
+=head2 32, fetchUserFailed
+
+Failed to fetch the user entry from LDAP.
+
+=head2 33, noGECOS
+
+No GECOS specified.
+
+=head2 34, updateFailed
+
+Failed to update an LDAP entry. This is a general-purpose code used
+whenever an C<< $entry->update($ldap) >> or similar modify/replace/delete
+operation fails. The errorString contains the specific LDAP error message
+and the DN of the affected entry.
+
+=head2 35, noPassword
+
+No password specified.
+
+=head2 36, setPasswordFailed
+
+Setting the password for the user failed.
+
+=head2 37, fetchUsersFailed
+
+Failed to fetch a list of users from LDAP when scanning for entries that
+may need updating (e.g. during a GID change cascade).
+
+=head2 38, noLDAP
+
+No LDAP connection object was passed to the plugin runner.
+
+=head2 39, noPluginDo
+
+The C<$opts{do}> parameter (which selection of plugins to process) has not
+been specified.
+
+=head2 40, pluginConfigMissing
+
+The specified selection of plugins to run does not exist in the
+configuration.
+
+=head2 41, pluginExecFailed
+
+Executing a plugin failed.
+
+=head2 42, noLDAPentry
+
+C<$opts{entry}> is not defined.
+
+=head2 43, entryNotLDAPEntry
+
+C<$opts{entry}> is not a Net::LDAP::Entry object.
+
+=head2 44, ldapNotLDAP
+
+C<$opts{ldap}> is not a Net::LDAP object.
+
+=head2 45, pluginError
+
+C<$returned{error}> from a plugin is set to true.
+
+=head2 46, updateAfterPassFailed
+
+Calling the LDAP update function on the entry modified by the userSetPass
+plugin failed. The unix password has been set though.
+
+=head2 47, noShell
+
+No shell specified.
+
+=head2 48, noHome
+
+No home directory specified.
+
+=head2 49, noMail
+
+No mail address specified.
+
+=head2 50, noTelephoneNumber
+
+No telephoneNumber specified.
+
+=head2 51, noMobile
+
+No mobile number specified.
+
+=head2 52, noTitle
+
+No title specified.
+
+=head2 53, noRoomNumber
+
+No roomNumber specified.
+
+=head2 54, noEmployeeNumber
+
+No employeeNumber specified.
+
+=head2 55, noEmployeeType
+
+No employeeType specified.
+
+=head2 56, noPreferredLanguage
+
+No preferredLanguage specified.
+
+=head2 57, noLabeledURI
+
+No labeledURI specified.
+
+=head2 58, noSN
+
+No sn (surname) specified.
+
+=head2 59, noGivenName
+
+No givenName specified.
+
+=head2 60, noDescription
+
+No description specified.
+
+=head2 61, noPostalAddress
+
+No postalAddress specified.
+
+=head2 62, noHomePostalAddress
+
+No homePostalAddress specified.
+
+=head2 63, noDisplayName
+
+No displayName specified.
+
+=head2 64, alreadyInetOrgPerson
+
+The user already has the inetOrgPerson objectClass.
+
+=head2 66, netgroupbaseNotConfigured
+
+The netgroupbase is not configured. Netgroup operations require the
+C<netgroupbase> configuration value to be set.
+
+=head2 67, noNetgroupName
+
+No netgroup name specified.
+
+=head2 68, noTripleSpecified
+
+No nisNetgroupTriple value specified.
+
+=head2 69, noMemberSpecified
+
+No memberNisNetgroup value specified.
+
+=head2 70, noCN
+
+No CN (common name) value specified.
+
+=head2 71, lastCN
+
+Cannot remove the last cn value from a user entry.
+
+=head1 CONFIG FILE
+
+The default is xdg_config_home().'/plugtoolsrc', which wraps
+around to "~/.config/plugtoolsrc". The file format is ini.
+
+The only required ones are 'bind', 'pass', 'groupbase', and
+'userbase'.
+
+    bind=cn=admin,dc=foo,dc=bar
+    pass=somebl00dyp@ssw0rd
+    userbase=ou=users,dc=foo,dc=bar
+    groupbase=ou=groups,dc=foo,dc=bar
+
+=head2 bind
+
+This is the DN to bind as.
+
+=head2 pass
+
+This is the password for the bind DN.
+
+=head2 userbase
+
+This is the base for where the users are located.
+
+=head2 groupbase
+
+This is the base where the groups are located.
+
+=head2 server
+
+This is the LDAP server to connect to. If the server is not
+specified, '127.0.0.1' is used.
+
+=head2 port
+
+This is the LDAP port to use. If the port is not specified, '389'
+is used.
+
+=head2 UIDstart
+
+This is the first UID to start checking for existing users at. The default is '1001'.
+
+=head2 GIDstart
+
+This is the first GID to start checking for existing groups at. The default is '1001'.
+
+=head2 defaultShell
+
+This is the default shell for a user. The default is '/bin/tcsh'.
+
+=head2 HOMEproto
+
+The prototype for the home directory. %%USERNAME%% is replaced with
+the username. The default is '/home/%%USERNAME%%/'.
+
+=head2 skeletonHome
+
+This is the location that will be copied for when creating a new home directory. If this is not defined,
+a blanked one will be created. The default is '/etc/skel'.
+
+=head2 chmodValue
+
+This is the numeric value the newly created home directory will be chmoded to. The default is '640'.
+
+=head2 chmodHome
+
+If home should be chmoded. The default value is '1', true.
+
+=head2 chownHome
+
+If home should be chowned. The default value is '1', true.
+
+=head2 createHome
+
+If this is true, it the home directory for the user will be created. The default is '1'.
+
+=head2 groupPrimary
+
+This is the attribute to use for when creating the DN for the group entry. Either 'cn' or
+'gidNumber' are currently accepted. The default is 'cn'.
+
+=head2 userPrimary
+
+This is the attribute to use for when creating the DN for the user entry. Either
+'cn', 'uid', or 'uidNumber' are currently accepted. The default is 'uid'.
+
+=head2 starttls
+
+Wether or not it should try to do start_tls.
+
+=head2 TLSverify
+
+The verify mode for TLS. The default is 'none'.
+
+=head3 none
+
+The server may provide a certificate but it will not be
+checked - this may mean you are be connected to the wrong
+server.
+
+=head3 optional
+
+Verify only when the server offers a certificate.
+
+=head3 require
+
+The server must provide a certificate, and it must be valid.
+
+=head2 SSLversion
+
+This is the SSL versions accepted.
+
+'sslv2', 'sslv3', 'sslv2/3', or 'tlsv1' are the possible values. The default
+is 'tlsv1'.
+
+=head2 SSLciphers
+
+This is a list of ciphers to accept. The string is in the standard OpenSSL
+format. The default value is 'ALL'.
+
+=head2 removeGroup
+
+This determines if it should try to remove the user's primary group after removing the
+user.
+
+The default value is '1', true.
+
+=head2 removeHome
+
+This determines if it should try to remove a user's home directory when deleting the
+user.
+
+The default value is '0', false.
+
+=head2 userUpdate
+
+This determines if it should update the primary GIDs for users after groupGIDchange
+has been called.
+
+The default value is '1', true.
+
+=head2 NSScheck
+
+If this is true, NSS is checked as well as LDAP for user, group, UID, and GID conflicts.
+
+The default value is '1', true.
+
+=head2 netgroupbase
+
+This is the base where the netgroups are located. If it is not set, the netgroup methods
+are disabled.
+
+    netgroupbase=ou=netgroups,dc=foo,dc=bar
+
+=head2 pluginAddGroup
+
+A comma seperated list of plugins to run when addGroup is called.
+
+=head2 pluginAddUser
+
+A comma seperated list of plugins to run when addUser is called.
+
+=head2 pluginGroupAddUser
+
+A comma seperated list of plugins to run when groupAddUser is called.
+
+=head2 pluginGroupGIDchange
+
+A comma seperated list of plugins to run when groupGIDchange is called.
+
+=head2 pluginGroupRemoveUser
+
+A comma seperated list of plugins to run when groupRemoveUser is called.
+
+=head2 pluginUserGECOSchange
+
+A comma seperated list of plugins to run when userGECOSchange is called.
+
+=head2 pluginUserSetPass
+
+A comma seperated list of plugins to run when userSetPass is called.
+
+=head2 pluginUserGIDchange
+
+A comma seperated list of plugins to run when userGIDchange is called.
+
+=head2 pluginUserShellChange
+
+A comma seperated list of plugins to run when userShellChange is called.
+
+=head2 pluginUserUIDchange
+
+A comma seperated list of plugins to run when userUIDchange is called.
+
+=head2 pluginDeleteUser
+
+A comma seperated list of plugins to run when deleteUser is called.
+
+=head2 pluginDeleteGroup
+
+A comma seperated list of plugins to run when deleteGroup is called.
+
+=head1 PLUGINS
+
+Plugins are supported by the functions specified in the config section.
+
+A plugin may be specified for any of those by setting that value to a comma seperated
+list of plugins. For example if you wanted to call 'Plugtools::Plugins::Dump' and then
+'Foo::Bar' for a userSetPass, you would set the value 'pluginsUserSetPass' equal to
+'Plugtools::Plugins::Dump,Foo::Bar'.
+
+Both hashes specified in the section covering the plugin function. The key 'self' is added
+to %opts before it is passed to the plugin. That key contains a copy of the Plugtools object.
+
+A plugin is a Perl module that is used via eval and then the function 'plugin' is called on
+it. The expected return is
+
+The plugin is called before the update method is called on a Net::LDAP::Entry object, except for
+the function 'userSetPass'. It is called after the password is updated.
+
+=head2 example
+
+What is shown below is copied from Plugtools::Plugins::Dump. This is a simple plugin
+that calls Data::Dumper->Dumper on what is passed to it.
+
+    package Plugtools::Plugins::Dump;
+    use warnings;
+    use strict;
+    use Data::Dumper;
+    our $VERSION = '0.0.0';
+    sub plugin{
+        my %opts;
+        if(defined($_[1])){
+            %opts= %{$_[1]};
+        };
+        my %args;
+        if(defined($_[2])){
+                %args= %{$_[2]};
+        };
+        print '%opts=...'."\n".Dumper(\%opts)."\n\n".'%args=...'."\n".Dumper(\%args);
+        my %returned;
+        $returned{error}=undef;
+        return %returned;
+    }
+
+=head1 AUTHOR
+
+Zane C. Bowers, C<< <vvelox at vvelox.net> >>
+
+=head1 BUGS
+
+Please report any bugs or feature requests to C<bug-plugtools at rt.cpan.org>, or through
+the web interface at L<http://rt.cpan.org/NoAuth/ReportBug.html?Queue=Plugtools>.  I will be notified, and then you'll
+automatically be notified of progress on your bug as I make changes.
+
+=head1 SUPPORT
+
+You can find documentation for this module with the perldoc command.
+
+    perldoc Plugtools
+
+
+You can also look for information at:
+
+=over 4
+
+=item * RT: CPAN's request tracker
+
+L<http://rt.cpan.org/NoAuth/Bugs.html?Dist=Plugtools>
+
+=item * AnnoCPAN: Annotated CPAN documentation
+
+L<http://annocpan.org/dist/Plugtools>
+
+=item * CPAN Ratings
+
+L<http://cpanratings.perl.org/d/Plugtools>
+
+=item * Search CPAN
+
+L<http://search.cpan.org/dist/Plugtools/>
+
+=back
+
+
+=head1 ACKNOWLEDGEMENTS
+
+
+=head1 COPYRIGHT & LICENSE
+
+Copyright 2010 Zane C. Bowers, all rights reserved.
+
+This program is free software; you can redistribute it and/or modify it
+under the same terms as Perl itself.
+
+
+=cut
+
+1;

@@ -5,7 +5,7 @@ use warnings;
 use Test::More tests => 1;
 
 BEGIN {
-	use_ok('App::Nisaba::Plugins::Dump');
+	use_ok('Plugtools::Plugins::Dump');
 }
 
-diag("Testing App::Nisaba::Plugins::Dump $App::Nisaba::Plugins::Dump::VERSION, Perl $], $^X");
+diag("Testing Plugtools::Plugins::Dump $Plugtools::Plugins::Dump::VERSION, Perl $], $^X");

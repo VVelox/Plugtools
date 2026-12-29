@@ -1,7 +1,0 @@
-% layout 'selfservice';
-% title 'Two-Factor Authentication';
-<div class="row justify-content-center mt-5">
-  <div class="col-sm-10 col-md-6">
-    %= include 'partials/totp_challenge_card', totp_post_url => url_for('totp_challenge_post')
-  </div>
-</div>

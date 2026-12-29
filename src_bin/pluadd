@@ -3,7 +3,7 @@
 use strict;
 use warnings;
 use Getopt::Std;
-use App::Nisaba;
+use Plugtools;
 
 $Getopt::Std::STANDARD_HELP_VERSION = 1;
 
@@ -36,9 +36,9 @@ sub main::HELP_MESSAGE {
 		. "This overrides the default value. If nothing is specified, '1' is used.\n" . "\n"
 		. "chownValue:\n"
 		. "This overrides te default value. If nothing is specified, '640' is used.\n" . "\n"
-		. "For more info, see the the perldocs for App::Nisaba and pluadd...\n"
+		. "For more info, see the the perldocs for Plugtools and pluadd...\n"
 		. "perldoc pluadd\n"
-		. "perldoc App::Nisaba\n";
+		. "perldoc Plugtools\n";
 } ## end sub main::HELP_MESSAGE
 
 #gets the options
@@ -50,30 +50,35 @@ if ( !defined( $opts{u} ) ) {
 	exit 254;
 }
 
-my $pt = App::Nisaba->new;
-if ( $pt->error ) {
-	warn('pluadd: Failed to initialize the App::Nisaba object');
-	exit $pt->error;
+# All Plugtools errors are fatal and need to be caught to be able to exit using the error code.
+my $pt = eval { Plugtools->new };
+if ( !defined($pt) ) {
+	warn( 'pluadd: Failed to initialize the Plugtools object: ' . $@ );
+	exit( $Error::Helper::error || 255 );
 }
 
-$pt->addUser(
-	{
-		user       => $opts{u},
-		uid        => $opts{U},
-		group      => $opts{g},
-		gid        => $opts{G},
-		gecos      => $opts{c},
-		shell      => $opts{s},
-		home       => $opts{h},
-		createHome => $opts{H},
-		chownHome  => $opts{O},
-		chmodHome  => $opts{p},
-		chmodValue => $opts{P}
-	}
-);
-if ( $pt->error ) {
-	warn('pluadd: Failed to add the user');
-	exit $pt->error;
+eval {
+	$pt->addUser(
+		{
+			user       => $opts{u},
+			uid        => $opts{U},
+			group      => $opts{g},
+			gid        => $opts{G},
+			gecos      => $opts{c},
+			shell      => $opts{s},
+			home       => $opts{h},
+			createHome => $opts{H},
+			skel       => $opts{S},
+			chownHome  => $opts{O},
+			chmodHome  => $opts{p},
+			chmodValue => $opts{P},
+			dump       => $opts{l},
+		}
+	);
+};
+if ( $@ || $pt->error ) {
+	warn( 'pluadd: Failed to add the user: ' . ( $@ || $pt->errorString ) );
+	exit( $pt->error || 255 );
 }
 
 exit 0;
@@ -142,9 +147,13 @@ Print any newly created or modified entries.
 
 =head1 EXIT CODES
 
-If the exit code is not listed below, it is what was the error code returned by App::Nisaba.
+If the exit code is not listed below, it is what was the error code returned by Plugtools.
 
-=head 254
+=head2 255
+
+Something failed that Plugtools has no error code for.
+
+=head2 254
 
 No user specified.
 

@@ -1,15 +1,12 @@
 use strict;
 use warnings;
 use ExtUtils::MakeMaker;
-use File::ShareDir::Install;
-
-install_share 'share';
 
 my %WriteMakefileArgs = (
-	NAME          => 'App::Nisaba',
+	NAME          => 'Plugtools',
 	AUTHOR        => 'Zane C. Bowers <vvelox@vvelox.net>',
-	VERSION_FROM  => 'lib/App/Nisaba.pm',
-	ABSTRACT_FROM => 'lib/App/Nisaba.pm',
+	VERSION_FROM  => 'lib/Plugtools.pm',
+	ABSTRACT_FROM => 'lib/Plugtools.pm',
 	( $ExtUtils::MakeMaker::VERSION >= 6.3002
 		? ( 'LICENSE' => 'perl' )
 		: () ),
@@ -19,17 +16,12 @@ my %WriteMakefileArgs = (
 		'src_bin/plgadd', 'src_bin/plgclean', 'src_bin/plgmod',  'src_bin/plgrm',
 		'src_bin/pluadd', 'src_bin/plumod',   'src_bin/plupass', 'src_bin/plurm',
 		'src_bin/plngmod',
-		'src_bin/mojo_nisaba',
-		'src_bin/mojo_nisaba_selfservice',
-		'src_bin/mojo_nisaba_sso',
 	],
 	CONFIGURE_REQUIRES => {
-		'ExtUtils::MakeMaker'     => '0',
-		'File::ShareDir::Install' => '0',
+		'ExtUtils::MakeMaker' => '0',
 	},
 	TEST_REQUIRES => {
 		'Test::More'              => '0',
-		'Crypt::JWT'              => '0',
 		'Net::LDAP::Server::Test' => '0',
 		'Net::LDAP::Server'       => '0',
 		'Test::OpenLDAP'          => '0',
@@ -43,18 +35,10 @@ my %WriteMakefileArgs = (
 		'Net::LDAP::Extension::SetPassword' => 0,
 		'String::ShellQuote'                => 0,
 		'Data::Dumper'                      => 0,
-		'Error::Helper'                     => '2.0.0',
-		'Mojolicious'                       => '9.0',
-		'File::ShareDir'                    => '1.0',
-		'File::ShareDir::Install'           => '0.13',
-		'Authen::TOTP'                      => 0,
-		'Imager::QRCode'                    => 0,
-		'CryptX'                            => 0,
-		'DBI'                               => 0,
-		'DBD::SQLite'                       => '1.50',
+		'Error::Helper'                     => '3.0.0',
 	},
 	dist  => { COMPRESS => 'gzip -9f', SUFFIX => 'gz', },
-	clean => { FILES    => 'App-Nisaba-*' },
+	clean => { FILES    => 'Plugtools-*' },
 );
 
 # Compatibility with old versions of ExtUtils::MakeMaker
@@ -76,6 +60,3 @@ delete $WriteMakefileArgs{LICENSE}
 	unless eval { ExtUtils::MakeMaker->VERSION('6.31'); 1 };
 
 WriteMakefile(%WriteMakefileArgs);
-
-package MY;
-use File::ShareDir::Install qw(postamble);

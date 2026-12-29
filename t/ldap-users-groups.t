@@ -2,8 +2,8 @@
 use strict;
 use warnings;
 
-# Tests App::Nisaba's user and group CRUD against a real (in-memory) LDAP
-# server via Net::LDAP::Server::Test. See t/lib/NisabaLDAPTest.pm for the
+# Tests Plugtools's user and group CRUD against a real (in-memory) LDAP
+# server via Net::LDAP::Server::Test. See t/lib/PlugtoolsLDAPTest.pm for the
 # harness details.
 #
 # The harness config sets createHome=0 / removeHome=0 / NSScheck=0, so no
@@ -13,15 +13,15 @@ use Test::More;
 use File::Basename ();
 use File::Spec;
 use lib File::Spec->catdir( File::Basename::dirname(__FILE__), 'lib' );
-use NisabaLDAPTest;
+use PlugtoolsLDAPTest;
 
-my ( $env, $skip ) = NisabaLDAPTest::setup();
+my ( $env, $skip ) = PlugtoolsLDAPTest::setup();
 plan skip_all => $skip if $skip;
 
 my $pt = $env->{pt};
-sub pt_try { return NisabaLDAPTest::pt_try( $pt, @_ ) }
+sub pt_try { return PlugtoolsLDAPTest::pt_try( $pt, @_ ) }
 
-END { NisabaLDAPTest::teardown($env) }
+END { PlugtoolsLDAPTest::teardown($env) }
 
 alarm(120);
 local $SIG{ALRM} = sub { die "test watchdog expired — LDAP server wedged?\n" };
@@ -244,48 +244,6 @@ is( $entry->get_value('gidNumber'), 5001, "member's primary GID followed the gro
 ( $ret, $err ) = pt_try( sub { $pt->groupGIDchange( { group => 'devs', gid => 'bad' } ) } );
 isnt( $err, '', 'non-numeric group GID change fails' );
 is( $pt->error, 8, 'non-numeric group GID sets error 8' );
-
-# ── userVerifyPassword (bind verification) ──────────────────────────────────
-# The harness verifies simple binds against the stored userPassword (see
-# _install_bind_verification in t/lib/NisabaLDAPTest.pm). The password is
-# written directly through the anchor connection because App::Nisaba's own
-# password-set methods use the SetPassword extended operation, which the test
-# server does not implement.
-
-my ($alice_dn);
-( $alice_dn, $err ) = pt_try( sub { $pt->findUserDN('alice') } );
-my $mod = $env->{anchor}->modify( $alice_dn, replace => { userPassword => 'correct horse' } );
-is( $mod->code, 0, 'userPassword set directly via the anchor connection' );
-
-( $ret, $err ) = pt_try( sub { $pt->userVerifyPassword( { user => 'alice', password => 'correct horse' } ) } );
-is( $err, '', 'correct password verifies' );
-is( $ret, 1,  'userVerifyPassword returns 1 on success' );
-
-( $ret, $err ) = pt_try( sub { $pt->userVerifyPassword( { user => 'alice', password => 'battery staple' } ) } );
-isnt( $err, '', 'wrong password is rejected' );
-is( $pt->error, 75, 'wrong password sets error 75 (authFailed)' );
-
-# bob exists but has no userPassword: a simple bind as him must fail.
-( $ret, $err ) = pt_try( sub { $pt->userVerifyPassword( { user => 'bob', password => 'anything' } ) } );
-isnt( $err, '', 'user without a stored password is rejected' );
-is( $pt->error, 75, 'passwordless user sets error 75 (authFailed)' );
-
-( $ret, $err ) = pt_try( sub { $pt->userVerifyPassword( { user => 'nosuchuser', password => 'x' } ) } );
-isnt( $err, '', 'unknown user is rejected' );
-is( $pt->error, 18, 'unknown user sets error 18 (userNotInLDAP)' );
-
-( $ret, $err ) = pt_try( sub { $pt->userVerifyPassword( { user => 'alice' } ) } );
-isnt( $err, '', 'missing password argument fails' );
-is( $pt->error, 35, 'missing password sets error 35 (noPassword)' );
-
-( $ret, $err ) = pt_try( sub { $pt->userVerifyPassword( { password => 'x' } ) } );
-isnt( $err, '', 'missing user argument fails' );
-is( $pt->error, 5, 'missing user sets error 5 (noUser)' );
-
-# The admin/service bind is unaffected by bind verification: connect() still
-# works after all of the above.
-my $post_ldap = $pt->connect;
-ok( $post_ldap && !$pt->error, 'admin connect() still binds with verification active' );
 
 # ── deleteUser ──────────────────────────────────────────────────────────────
 

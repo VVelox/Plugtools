@@ -2,27 +2,24 @@
 use strict;
 use warnings;
 
-# Tests App::Nisaba's inetOrgPerson attribute management (title, mail,
+# Tests Plugtools's inetOrgPerson attribute management (title, mail,
 # telephone, ...), CN handling, and group hygiene helpers (groupClean,
 # removeUserFromGroups) against the in-memory LDAP server. See
-# t/lib/NisabaLDAPTest.pm for the harness details.
-#
-# Schema-dependent families (TOTP, passkey, oidcSubject, SSH keys) live in
-# the real-slapd tests instead — they need subschema discovery.
+# t/lib/PlugtoolsLDAPTest.pm for the harness details.
 
 use Test::More;
 use File::Basename ();
 use File::Spec;
 use lib File::Spec->catdir( File::Basename::dirname(__FILE__), 'lib' );
-use NisabaLDAPTest;
+use PlugtoolsLDAPTest;
 
-my ( $env, $skip ) = NisabaLDAPTest::setup();
+my ( $env, $skip ) = PlugtoolsLDAPTest::setup();
 plan skip_all => $skip if $skip;
 
 my $pt = $env->{pt};
-sub pt_try { return NisabaLDAPTest::pt_try( $pt, @_ ) }
+sub pt_try { return PlugtoolsLDAPTest::pt_try( $pt, @_ ) }
 
-END { NisabaLDAPTest::teardown($env) }
+END { PlugtoolsLDAPTest::teardown($env) }
 
 alarm(120);
 local $SIG{ALRM} = sub { die "test watchdog expired — LDAP server wedged?\n" };

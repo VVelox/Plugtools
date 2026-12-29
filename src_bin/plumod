@@ -3,7 +3,7 @@
 use strict;
 use warnings;
 use Getopt::Std;
-use App::Nisaba;
+use Plugtools;
 
 $Getopt::Std::STANDARD_HELP_VERSION = 1;
 
@@ -28,9 +28,9 @@ sub main::HELP_MESSAGE {
 		. "home - Change the home directory for a user.\n"
 		. "uid - Change the UID for a user.\n"
 		. "shell - Change the shell for a user.\n" . "\n"
-		. "For more info, see the the perldocs for App::Nisaba and plurm...\n"
+		. "For more info, see the the perldocs for Plugtools and plurm...\n"
 		. "perldoc plurm\n"
-		. "perldoc App::Nisaba\n";
+		. "perldoc Plugtools\n";
 } ## end sub main::HELP_MESSAGE
 
 #gets the options
@@ -47,81 +47,52 @@ if ( !defined( $opts{a} ) ) {
 	exit 253;
 }
 
-my $pt = App::Nisaba->new;
-if ( $pt->error ) {
-	warn('plumod: Failed to initialize the App::Nisaba object');
-	exit $pt->error;
+# All Plugtools errors are fatal and need to be caught to be able to exit using the error code.
+my $pt = eval { Plugtools->new };
+if ( !defined($pt) ) {
+	warn( 'plumod: Failed to initialize the Plugtools object: ' . $@ );
+	exit( $Error::Helper::error || 255 );
 }
 
 if ( $opts{a} eq 'gecos' ) {
-	$pt->userGECOSchange(
-		{
-			user  => $opts{u},
-			gecos => $opts{c},
-			dump  => $opts{l},
-		}
-	);
-	if ( $pt->error ) {
-		warn('plumod: Failed to modify the user');
-		exit $pt->error;
+	eval { $pt->userGECOSchange( { user => $opts{u}, gecos => $opts{c}, dump => $opts{l}, } ); };
+	if ( $@ || $pt->error ) {
+		warn( 'plumod: Failed to modify the user: ' . ( $@ || $pt->errorString ) );
+		exit( $pt->error || 255 );
 	}
-} ## end if ( $opts{a} eq 'gecos' )
+}
 
 if ( $opts{a} eq 'shell' ) {
-	$pt->userShellChange(
-		{
-			user  => $opts{u},
-			shell => $opts{s},
-			dump  => $opts{l},
-		}
-	);
-	if ( $pt->error ) {
-		warn('plumod: Failed to modify the user');
-		exit $pt->error;
+	eval { $pt->userShellChange( { user => $opts{u}, shell => $opts{s}, dump => $opts{l}, } ); };
+	if ( $@ || $pt->error ) {
+		warn( 'plumod: Failed to modify the user: ' . ( $@ || $pt->errorString ) );
+		exit( $pt->error || 255 );
 	}
-} ## end if ( $opts{a} eq 'shell' )
+}
 
 if ( $opts{a} eq 'gid' ) {
-	$pt->userGIDchange(
-		{
-			user => $opts{u},
-			gid  => $opts{g},
-			dump => $opts{l},
-		}
-	);
-	if ( $pt->error ) {
-		warn('plumod: Failed to modify the user');
-		exit $pt->error;
+	eval { $pt->userGIDchange( { user => $opts{u}, gid => $opts{g}, dump => $opts{l}, } ); };
+	if ( $@ || $pt->error ) {
+		warn( 'plumod: Failed to modify the user: ' . ( $@ || $pt->errorString ) );
+		exit( $pt->error || 255 );
 	}
-} ## end if ( $opts{a} eq 'gid' )
+}
 
 if ( $opts{a} eq 'home' ) {
-	$pt->userHomeChange(
-		{
-			user => $opts{u},
-			home => $opts{H},
-			dump => $opts{l},
-		}
-	);
-	if ( $pt->error ) {
-		warn('plumod: Failed to modify the user');
-		exit $pt->error;
+	eval { $pt->userHomeChange( { user => $opts{u}, home => $opts{H}, dump => $opts{l}, } ); };
+	if ( $@ || $pt->error ) {
+		warn( 'plumod: Failed to modify the user: ' . ( $@ || $pt->errorString ) );
+		exit( $pt->error || 255 );
 	}
-} ## end if ( $opts{a} eq 'home' )
+}
 
 if ( $opts{a} eq 'uid' ) {
-	$pt->userUIDchange(
-		{
-			user => $opts{u},
-			uid  => $opts{U},
-			dump => $opts{l},
-		}
-	);
-	if ( $pt->error ) {
-		warn('plumod: Failed to modify the user');
-		exit $pt->error;
+	eval { $pt->userUIDchange( { user => $opts{u}, uid => $opts{U}, dump => $opts{l}, } ); };
+	if ( $@ || $pt->error ) {
+		warn( 'plumod: Failed to modify the user: ' . ( $@ || $pt->errorString ) );
+		exit( $pt->error || 255 );
 	}
-} ## end if ( $opts{a} eq 'uid' )
+}
 
 exit 0;
 
@@ -191,7 +162,11 @@ The new UID for a user.
 
 =head1 EXIT CODES
 
-If the exit code is not listed below, it is what was the error code returned by App::Nisaba.
+If the exit code is not listed below, it is what was the error code returned by Plugtools.
+
+=head2 255
+
+Something failed that Plugtools has no error code for.
 
 =head2 254
 

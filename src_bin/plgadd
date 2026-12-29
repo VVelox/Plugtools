@@ -25,7 +25,7 @@
 use strict;
 use warnings;
 use Getopt::Std;
-use App::Nisaba;
+use Plugtools;
 
 $Getopt::Std::STANDARD_HELP_VERSION = 1;
 
@@ -40,9 +40,9 @@ sub main::HELP_MESSAGE {
 		. "-g <group name>  - The group to add.\n"
 		. "-G <GID>  - The GID to use for the group.\n"
 		. "-l  - If \$entry->dump should be called for a newly created entry.\n" . "\n"
-		. "For more info, see the the perldocs for App::Nisaba and plgadd...\n"
+		. "For more info, see the the perldocs for Plugtools and plgadd...\n"
 		. "perldoc plgadd\n"
-		. "perldoc App::Nisaba\n";
+		. "perldoc Plugtools\n";
 }
 
 #gets the options
@@ -54,22 +54,17 @@ if ( !defined( $opts{g} ) ) {
 	exit 254;
 }
 
-my $pt = App::Nisaba->new;
-if ( $pt->error ) {
-	warn('plgadd: Failed to initialize the App::Nisaba object');
-	exit $pt->error;
+# All Plugtools errors are fatal and need to be caught to be able to exit using the error code.
+my $pt = eval { Plugtools->new };
+if ( !defined($pt) ) {
+	warn( 'plgadd: Failed to initialize the Plugtools object: ' . $@ );
+	exit( $Error::Helper::error || 255 );
 }
 
-$pt->addGroup(
-	{
-		group => $opts{g},
-		gid   => $opts{G},
-		dump  => $opts{l},
-	}
-);
-if ( $pt->error ) {
-	warn('plgadd: addGroup errored');
-	exit $pt->error;
+eval { $pt->addGroup( { group => $opts{g}, gid => $opts{G}, dump => $opts{l}, } ); };
+if ( $@ || $pt->error ) {
+	warn( 'plgadd: addGroup errored: ' . ( $@ || $pt->errorString ) );
+	exit( $pt->error || 255 );
 }
 exit 0;
 
@@ -97,7 +92,11 @@ The GID for the group.
 
 =head1 EXIT CODES
 
-If the exit code is not listed below, it is what was the error code returned by App::Nisaba.
+If the exit code is not listed below, it is what was the error code returned by Plugtools.
+
+=head2 255
+
+Something failed that Plugtools has no error code for.
 
 =head2 254
 
@@ -139,7 +138,7 @@ any
 
 =head2 SEE ALSO
 
-App::Nisaba
+Plugtools
 
 =head1 README
 
