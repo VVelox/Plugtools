@@ -1,8 +1,8 @@
 package App::Nisaba::WebSelfService;
 
 use Mojo::Base 'Mojolicious', -signatures;
-use App::Nisaba;
-use File::ShareDir 'dist_dir';
+use experimental 'signatures';    # redundant at runtime; here so perlcritic recognises signatures
+use App::Nisaba::WebUtil ();
 
 =head1 NAME
 
@@ -37,50 +37,20 @@ routes.
 =cut
 
 sub startup ($self) {
-	my $share = dist_dir('App-Nisaba');
+	# Templates, App::Nisaba instance, session secret and cookie hardening,
+	# pt/pt_call helpers, CSRF, rate limiting, and Hypnotoad tuning — shared
+	# with the other Nisaba web apps.
+	App::Nisaba::WebUtil::install_common_startup( $self,
+		app_description => 'App::Nisaba::WebSelfService (self-service portal)' );
 
-	$self->renderer->paths( ["$share/templates"] );
-	$self->static->paths( ["$share/public"] );
-
-	# Instantiate App::Nisaba
-	my $config_file = $ENV{NISABA_CONFIG};
-	my $pt          = App::Nisaba->new( defined($config_file) ? { config => $config_file } : () );
-
-	# Session secret — read from config, fall back to default
-	my $default_secret = 'nisaba_change_me';
-	my $secret         = $pt->{ini}->{''}->{websecret} // $default_secret;
-	$self->secrets( [$secret] );
-
-	# Helper to access the App::Nisaba instance
-	$self->helper( pt => sub { $pt } );
-
-	# Helper to call a pt method and return an error string (empty = success)
-	$self->helper(
-		pt_call => sub {
-			my ( $c, $code ) = @_;
-			eval { $code->() };
-			return $@ if $@;
-			if ( $c->pt->error ) {
-				return $c->pt->errorString || ( 'Error code ' . $c->pt->error );
-			}
-			return '';
-		}
-	);
-
-	# Helper: password reset requires SMTP configured AND a non-default secret
+	# Helper: password reset requires SMTP configured. The reset token is HMAC'd
+	# with the session secret; that secret is now guaranteed to be an explicitly
+	# configured value (startup aborts otherwise), so no default-secret guard is
+	# needed here.
 	$self->helper(
 		reset_available => sub {
 			my ($c) = @_;
-			return $c->pt->smtpAvailable
-				&& ( $c->app->secrets->[0] ne $default_secret );
-		}
-	);
-
-	# Helper: passkey login is available when the passkey schema is loaded
-	$self->helper(
-		passkey_login_available => sub {
-			my ($c) = @_;
-			return eval { $c->pt->passkeySchemaAvailable } ? 1 : 0;
+			return $c->pt->smtpAvailable;
 		}
 	);
 

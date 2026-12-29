@@ -1,0 +1,48 @@
+/* Shared by all three Nisaba web apps and loaded after Bootstrap. The Content
+   Security Policy blocks inline styles, so any the templates need go here. */
+
+body { padding-top: 56px; font-size: 0.9rem; }
+.navbar-brand { color: #dc3545 !important; font-weight: 700; letter-spacing: 2px; font-size: 1.1rem; }
+.form-label { font-size: 0.78rem; color: #adb5bd; margin-bottom: 2px; }
+
+/* Admin tables only; self-service and SSO tables wrap as usual. */
+.admin .table-sm td, .admin .table-sm th { white-space: nowrap; font-size: 0.82rem; }
+
+/* Sortable tables, see js/table-sort.js */
+th.sortable { cursor: pointer; user-select: none; }
+th.sortable:hover { background-color: rgba(255,255,255,.05); }
+.sort-icon::after { content: ' \2195'; opacity: .35; font-size: .75em; }
+th.sort-asc  .sort-icon::after { content: ' \2191'; opacity: 1; }
+th.sort-desc .sort-icon::after { content: ' \2193'; opacity: 1; }
+
+/* Widths Bootstrap has no class for. w-min shrinks a column to its content. */
+.w-min { width: 1%; }
+.w-20 { width: 20%; }
+.w-30 { width: 30%; }
+.w-35 { width: 35%; }
+.w-40 { width: 40%; }
+.w-45 { width: 45%; }
+.w-55 { width: 55%; }
+.w-6rem { width: 6rem; }
+.w-9rem { width: 9rem; }
+.mw-200px { max-width: 200px; }
+.mw-400px { max-width: 400px; }
+.mw-480px { max-width: 480px; }
+.mw-520px { max-width: 520px; }
+.mw-640px { max-width: 640px; }
+.mw-650px { max-width: 650px; }
+.mw-720px { max-width: 720px; }
+
+/* Small text, in hundredths of a rem. */
+.fs-72 { font-size: 0.72rem; }
+.fs-75 { font-size: 0.75rem; }
+.fs-78 { font-size: 0.78rem; }
+.fs-80 { font-size: 0.8rem; }
+
+.cursor-pointer { cursor: pointer; }
+
+/* The provider's public keys on the OIDC client list. */
+.provider-jwks { max-height: 200px; overflow: auto; font-size: 0.75rem; }
+
+/* A relying party's logo on the consent screen. */
+.client-logo { max-height: 64px; max-width: 200px; }

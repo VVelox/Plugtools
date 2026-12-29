@@ -18,46 +18,35 @@
     ['clientSecret', 'oidcClientSecret', 'Client Secret', 'secret', undef],
   );
 
+  # Only fields the SSO provider actually acts on are offered. A control that
+  # writes a value nothing reads is worse than no control at all — see the
+  # list of deliberate omissions in Web::Controller::OIDC::update.
   my @core_select_fields = (
     ['applicationType', 'oidcApplicationType',          'Application Type',   'select', [qw(web native)]],
-    ['subjectType',     'oidcSubjectType',              'Subject Type',       'select', [qw(public pairwise)]],
   );
 
-  # Auth method options: [value, short_label, description]
+  # Auth method options: [value, short_label, description]. Only methods the
+  # SSO provider's token endpoint actually implements are offered.
   my @auth_methods = (
     ['client_secret_basic', 'HTTP Basic',           'Client sends ID and secret via HTTP Basic Authorization header'],
     ['client_secret_post',  'POST Body',            'Client sends ID and secret as POST form parameters'],
-    ['client_secret_jwt',   'JWT (Shared Secret)',   'Client authenticates with a JWT signed using the client secret (HMAC)'],
-    ['private_key_jwt',     'JWT (Private Key)',     'Client authenticates with a JWT signed using its own private key (RSA/EC)'],
     ['none',                'None (Public Client)',  'No client authentication — for public/native clients that have no secret'],
   );
 
+  # Shown on the consent screen, so these are constrained to http(s) on write.
   my @uri_fields = (
     ['clientURI',           'oidcClientURI',           'Client URI'],
     ['logoURI',             'oidcLogoURI',             'Logo URI'],
     ['policyURI',           'oidcPolicyURI',           'Policy URI'],
     ['tosURI',              'oidcTosURI',              'ToS URI'],
-    ['jwksURI',             'oidcJwksURI',             'JWKS URI'],
-    ['initiateLoginURI',    'oidcInitiateLoginURI',    'Initiate Login URI'],
-    ['sectorIdentifierURI', 'oidcSectorIdentifierURI', 'Sector Identifier URI'],
   );
 
   my @crypto_fields = (
     ['idTokenSignedResponseAlg',     'oidcIdTokenSignedResponseAlg',     'ID Token Signing Alg'],
-    ['idTokenEncryptedResponseAlg',  'oidcIdTokenEncryptedResponseAlg',  'ID Token Encryption Alg'],
-    ['idTokenEncryptedResponseEnc',  'oidcIdTokenEncryptedResponseEnc',  'ID Token Encryption Enc'],
-    ['userInfoSignedResponseAlg',    'oidcUserInfoSignedResponseAlg',    'UserInfo Signing Alg'],
-    ['userInfoEncryptedResponseAlg', 'oidcUserInfoEncryptedResponseAlg', 'UserInfo Encryption Alg'],
-    ['userInfoEncryptedResponseEnc', 'oidcUserInfoEncryptedResponseEnc', 'UserInfo Encryption Enc'],
-    ['requestObjectSigningAlg',      'oidcRequestObjectSigningAlg',      'Request Object Signing Alg'],
-    ['requestObjectEncryptionAlg',   'oidcRequestObjectEncryptionAlg',   'Request Object Encryption Alg'],
-    ['requestObjectEncryptionEnc',   'oidcRequestObjectEncryptionEnc',   'Request Object Encryption Enc'],
-    ['tokenEndpointAuthSigningAlg',  'oidcTokenEndpointAuthSigningAlg',  'Token Endpoint Auth Signing Alg'],
   );
 
   my @meta_fields = (
     ['defaultMaxAge',  'oidcDefaultMaxAge',  'Default Max Age',    'number'],
-    ['requireAuthTime','oidcRequireAuthTime', 'Require Auth Time',  'text'],
     ['softwareId',     'oidcSoftwareId',      'Software ID',        'text'],
     ['softwareVersion','oidcSoftwareVersion', 'Software Version',   'text'],
   );
@@ -75,9 +64,10 @@
   );
 %>
 
-<!-- Generated credentials (shown once after creation or regeneration) -->
-% my $new_id     = flash('new_client_id');
-% my $new_secret = flash('new_client_secret');
+<!-- Generated credentials (shown once after creation or regeneration; passed
+     via the stash, never through the session cookie) -->
+% my $new_id     = stash('new_client_id');
+% my $new_secret = stash('new_client_secret');
 % if ($new_id || $new_secret) {
 <div class="alert alert-success alert-dismissible mb-4" role="alert">
   % if ($new_id) {
@@ -128,7 +118,7 @@
         <table class="table table-sm mb-0">
           <tbody>
             <tr>
-              <th class="ps-3" style="width:40%">Client ID</th>
+              <th class="ps-3 w-40">Client ID</th>
               <td>
                 <code><%= $entry->get_value('oidcClientId') %></code>
                 <button class="btn btn-sm btn-link py-0 px-1 oidc-copy-btn"
@@ -148,10 +138,19 @@
             <tr>
               <th class="ps-3">Client Secret</th>
               <td>
-                % if ($entry->get_value('oidcClientSecret')) {
-                  <span class="text-warning fst-italic">&lt;set&gt;</span>
-                % } else {
+                % my $stored_secret = $entry->get_value('oidcClientSecret') // '';
+                % if ($stored_secret eq '') {
                   <span class="text-muted">not set (public)</span>
+                % } elsif (App::Nisaba::WebUtil::client_secret_is_hashed($stored_secret)) {
+                  <span class="text-success fst-italic">&lt;stored hashed&gt;</span>
+                % } else {
+                  <span class="text-danger fst-italic">&lt;stored in cleartext&gt;</span>
+                  <form method="post" action="/oidc/<%= $clientId %>" class="d-inline"
+                        data-confirm="Replace the stored cleartext secret with a hash? The client keeps its existing secret and needs no reconfiguration.">
+                    <%= csrf_field %>
+                    <input type="hidden" name="action" value="hashSecret">
+                    <button class="btn btn-sm btn-link py-0 px-1">hash it</button>
+                  </form>
                 % }
               </td>
               <td class="text-end pe-3">
@@ -210,7 +209,7 @@
           <tbody>
             % for my $uf (@uri_fields) {
             <tr>
-              <th class="ps-3" style="width:40%"><%= $uf->[2] %></th>
+              <th class="ps-3 w-40"><%= $uf->[2] %></th>
               <td>
                 % my $uv = $entry->get_value($uf->[1]) // '';
                 % if ($uv) {
@@ -242,9 +241,10 @@
         <ul class="list-group list-group-flush mb-3">
           % for my $v (sort @vals) {
           <li class="list-group-item d-flex justify-content-between align-items-center px-0">
-            <code style="font-size:0.8rem"><%= $v %></code>
+            <code class="fs-80"><%= $v %></code>
             <form method="post" action="/oidc/<%= $clientId %>"
                   data-confirm="<%= $ms->[5] %>">
+              <%= csrf_field %>
               <input type="hidden" name="action" value="<%= $ms->[0] %>_remove">
               <input type="hidden" name="value" value="<%= $v %>">
               <button class="btn btn-outline-danger btn-sm">Remove</button>
@@ -256,6 +256,7 @@
         <p class="text-muted">None configured.</p>
         % }
         <form method="post" action="/oidc/<%= $clientId %>" class="d-flex gap-2">
+          <%= csrf_field %>
           <input type="hidden" name="action" value="<%= $ms->[0] %>_add">
           <input type="<%= $ms->[3] %>" name="value" class="form-control form-control-sm"
                  placeholder="<%= $ms->[4] %>" required>
@@ -281,6 +282,7 @@
               % for my $tv (sort @tvals) {
               <form method="post" action="/oidc/<%= $clientId %>" class="d-inline me-1 mb-1"
                     data-confirm="<%= $ts->[5] %>">
+                <%= csrf_field %>
                 <input type="hidden" name="action" value="<%= $ts->[0] %>_remove">
                 <input type="hidden" name="value" value="<%= $tv %>">
                 <button class="btn btn-sm btn-outline-secondary" title="Click to remove">
@@ -293,6 +295,7 @@
             <p class="text-muted mb-3">None configured.</p>
             % }
             <form method="post" action="/oidc/<%= $clientId %>" class="d-flex gap-2">
+              <%= csrf_field %>
               <input type="hidden" name="action" value="<%= $ts->[0] %>_add">
               % if ($ts->[0] eq 'grantType') {
               <select name="value" class="form-select form-select-sm">
@@ -337,6 +340,7 @@
             <%= $c %>
             <form method="post" action="/oidc/<%= $clientId %>"
                   data-confirm="Remove this contact?">
+              <%= csrf_field %>
               <input type="hidden" name="action" value="contact_remove">
               <input type="hidden" name="value" value="<%= $c %>">
               <button class="btn btn-outline-danger btn-sm">Remove</button>
@@ -348,6 +352,7 @@
         <p class="text-muted">No contacts configured.</p>
         % }
         <form method="post" action="/oidc/<%= $clientId %>" class="d-flex gap-2">
+          <%= csrf_field %>
           <input type="hidden" name="action" value="contact_add">
           <input type="email" name="value" class="form-control form-control-sm" placeholder="email" required>
           <button class="btn btn-primary btn-sm text-nowrap">Add</button>
@@ -365,7 +370,7 @@
           <tbody>
             % for my $cf (@crypto_fields) {
             <tr>
-              <th class="ps-3" style="width:55%"><%= $cf->[2] %></th>
+              <th class="ps-3 w-55"><%= $cf->[2] %></th>
               <td>
                 % my $cv = $entry->get_value($cf->[1]) // '';
                 % if ($cv ne '') {
@@ -383,43 +388,16 @@
           </tbody>
         </table>
       </div>
-      <%
-        my $jwks_json = $entry->get_value('oidcJwks') // '';
-        my $pub_jwks_json = '';
-        if ($jwks_json ne '') {
-          eval {
-            my $jwks = Mojo::JSON::decode_json($jwks_json);
-            if ($jwks->{keys} && ref $jwks->{keys} eq 'ARRAY') {
-              my @pub_keys;
-              for my $key (@{$jwks->{keys}}) {
-                my %pub;
-                for my $f (qw(kty n e kid use alg key_ops)) {
-                  $pub{$f} = $key->{$f} if defined $key->{$f};
-                }
-                $pub{use} //= 'sig';
-                push @pub_keys, \%pub;
-              }
-              $pub_jwks_json = Mojo::JSON::encode_json({keys => \@pub_keys});
-            }
-          };
-        }
-      %>
       <div class="card-footer">
-        % if ($pub_jwks_json ne '') {
-        <div class="d-flex justify-content-between align-items-center mb-2">
-          <small class="fw-bold">Public Key (JWK Set)</small>
-          <button class="btn btn-sm btn-outline-secondary py-0 oidc-copy-btn"
-                  data-copy="<%= $pub_jwks_json %>">Copy</button>
-        </div>
-        <pre class="mb-2 small" style="max-height:200px;overflow:auto;font-size:0.75rem"><%= $pub_jwks_json %></pre>
-        % } else {
-        <p class="text-muted mb-2">No signing key configured.</p>
-        % }
-        <form method="post" action="/oidc/<%= $clientId %>"
-              data-confirm="Regenerate the signing key pair? Existing tokens signed with the old key will no longer verify.">
-          <input type="hidden" name="action" value="regenerateKeys">
-          <button class="btn btn-sm btn-outline-warning"><%= $pub_jwks_json ne '' ? 'Regenerate Keys' : 'Generate Keys' %></button>
-        </form>
+        <small class="fw-bold d-block mb-1">Signing Key</small>
+        <p class="text-muted small mb-0">
+          RS256 — ID tokens are signed with the
+          <a href="<%= url_for('oidc_index') %>">provider signing key</a>,
+          published at <code>/jwks</code>. It is shared by every client:
+          relying parties all verify against that one key set, so a key per
+          client would isolate nothing. No shared secret is involved, so only
+          this provider can issue a token in a user's name.
+        </p>
       </div>
     </div>
   </div>
@@ -433,7 +411,7 @@
           <tbody>
             % for my $mf (@meta_fields) {
             <tr>
-              <th class="ps-3" style="width:45%"><%= $mf->[2] %></th>
+              <th class="ps-3 w-45"><%= $mf->[2] %></th>
               <td>
                 % my $mv = $entry->get_value($mf->[1]) // '';
                 % if ($mv ne '') {
@@ -457,11 +435,12 @@
 </div>
 
 <!-- ═══ Danger Zone ═══ -->
-<div class="card border-danger mt-4" style="max-width:400px">
+<div class="card border-danger mt-4 mw-400px">
   <div class="card-header text-danger"><strong>Danger Zone</strong></div>
   <div class="card-body">
     <form method="post" action="/oidc/<%= $clientId %>/delete"
           data-confirm="Permanently delete OIDC client <%= $clientId %>?">
+      <%= csrf_field %>
       <button class="btn btn-danger">Delete Client</button>
     </form>
   </div>
@@ -472,7 +451,7 @@
      ═══════════════════════════════════════════════════════════════ -->
 
 <!-- LDAP entry viewer -->
-% my %sensitive = map { lc($_) => 1 } qw(oidcClientSecret oidcRegistrationAccessToken);
+% my %sensitive = map { lc($_) => 1 } qw(oidcClientSecret oidcRegistrationAccessToken oidcJwks);
 <div class="modal fade" id="modal-ldap-entry" tabindex="-1">
   <div class="modal-dialog modal-lg modal-dialog-scrollable"><div class="modal-content">
     <div class="modal-header">
@@ -480,7 +459,7 @@
       <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
     </div>
     <div class="modal-body">
-<pre class="mb-0" style="font-size:0.78rem">dn: <%= $entry->dn %>
+<pre class="mb-0 fs-78">dn: <%= $entry->dn %>
 % for my $attr ($entry->attributes) {
 % for my $val ($entry->get_value($attr)) {
 % if ($sensitive{lc($attr)}) {
@@ -503,6 +482,7 @@
 <div class="modal fade" id="modal-<%= $uf->[0] %>" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/oidc/<%= $clientId %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="<%= $uf->[0] %>">
       <div class="modal-header">
         <h5 class="modal-title">Edit <%= $uf->[2] %></h5>
@@ -527,6 +507,7 @@
 <div class="modal fade" id="modal-clientName" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/oidc/<%= $clientId %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="clientName">
       <div class="modal-header">
         <h5 class="modal-title">Edit Client Name</h5>
@@ -557,6 +538,7 @@
       <p class="text-muted small">Generate a new random secret. The new secret will be shown once so you can copy it.</p>
       <div class="d-flex gap-2">
         <form method="post" action="/oidc/<%= $clientId %>">
+          <%= csrf_field %>
           <input type="hidden" name="action" value="regenerateSecret">
           <button class="btn btn-primary">Regenerate Secret</button>
         </form>
@@ -575,6 +557,7 @@
 <div class="modal fade" id="modal-<%= $sf->[0] %>" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/oidc/<%= $clientId %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="<%= $sf->[0] %>">
       <div class="modal-header">
         <h5 class="modal-title">Edit <%= $sf->[2] %></h5>
@@ -600,6 +583,7 @@
 <div class="modal fade" id="modal-authMethod" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/oidc/<%= $clientId %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="authMethod">
       <div class="modal-header">
         <h5 class="modal-title">Edit Token Endpoint Auth Method</h5>
@@ -633,6 +617,7 @@
 <div class="modal fade" id="modal-<%= $cf->[0] %>" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/oidc/<%= $clientId %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="<%= $cf->[0] %>">
       <div class="modal-header">
         <h5 class="modal-title">Edit <%= $cf->[2] %></h5>
@@ -640,10 +625,18 @@
       </div>
       <div class="modal-body">
         <label class="form-label"><%= $cf->[2] %></label>
+        % if ($cf->[0] eq 'idTokenSignedResponseAlg') {
+        % my $cur_alg = $entry->get_value($cf->[1]) // '';
+        <select name="value" class="form-select">
+          <option value="RS256" <%= $cur_alg eq 'RS256' ? 'selected' : '' %>>RS256</option>
+        </select>
+        <div class="form-text">RS256 is the only algorithm the provider signs with, using its own key. Unsigned (<code>none</code>) and HS256 ID tokens are not supported.</div>
+        % } else {
         <input type="text" name="value" class="form-control"
                value="<%= $entry->get_value($cf->[1]) // '' %>"
                placeholder="e.g. RS256, A128CBC-HS256">
         <div class="form-text">Leave blank to clear. Common values: RS256, ES256, A128CBC-HS256, A256GCM.</div>
+        % }
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
@@ -659,6 +652,7 @@
 <div class="modal fade" id="modal-<%= $mf->[0] %>" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/oidc/<%= $clientId %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="<%= $mf->[0] %>">
       <div class="modal-header">
         <h5 class="modal-title">Edit <%= $mf->[2] %></h5>
@@ -685,20 +679,4 @@
 </div>
 % }
 
-<!-- ═══ Copy-to-clipboard script ═══ -->
-<script>
-(function () {
-  document.querySelectorAll('.oidc-copy-btn').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      var text = btn.getAttribute('data-copy');
-      if (navigator.clipboard) {
-        navigator.clipboard.writeText(text).then(function () {
-          var orig = btn.innerHTML;
-          btn.innerHTML = '&#10003;';
-          setTimeout(function () { btn.innerHTML = orig; }, 1200);
-        });
-      }
-    });
-  });
-})();
-</script>
+<script src="/js/show-pages.js"></script>

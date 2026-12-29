@@ -5,10 +5,8 @@ use strict;
 use Config::IniHash;
 use File::BaseDir qw/xdg_config_home/;
 use Net::LDAP;
+use Net::LDAP::Util qw(escape_filter_value escape_dn_value);
 use Net::LDAP::Entry;
-use Net::LDAP::posixAccount;
-use Net::LDAP::posixGroup;
-use Net::LDAP::nisNetgroup;
 use String::ShellQuote;
 use Net::LDAP::Extension::SetPassword;
 use Net::SMTP;
@@ -262,7 +260,7 @@ sub _getLDAPGroupEntry {
 	my ( $self, $ldap, $group ) = @_;
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{groupbase},
-		filter => '(&(objectClass=posixGroup)(cn=' . $group . '))',
+		filter => '(&(objectClass=posixGroup)(cn=' . escape_filter_value($group) . '))',
 	);
 	return undef if $mesg->{errorMessage} ne '';
 	return $mesg->pop_entry;
@@ -271,14 +269,33 @@ sub _getLDAPGroupEntry {
 # Return the LDAP entry for a posixAccount by uid, or undef.
 # Caller must already hold an active $ldap connection.
 sub _getLDAPUserEntry {
-	my ( $self, $ldap, $user ) = @_;
+	my ( $self, $ldap, $user, $attrs ) = @_;
+
+	# $attrs, when given, is passed straight through as the search's attribute
+	# list. Callers only need it to ask for an operational attribute such as
+	# entryUUID, which a directory does not return unless named: the list then
+	# has to include '*' as well, or the ordinary user attributes disappear
+	# with it. Omitted, the search takes the server default and every caller
+	# that predates this behaves exactly as before.
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{userbase},
-		filter => '(uid=' . $user . ')',
+		filter => '(uid=' . escape_filter_value($user) . ')',
+		( ( defined $attrs && ref $attrs eq 'ARRAY' && @{$attrs} ) ? ( attrs => $attrs ) : () ),
 	);
-	return undef if $mesg->{errorMessage} ne '';
+
+	# A real search failure (server error, missing base, or a filter the
+	# directory rejects) must not be silently returned as undef and then
+	# misreported by callers as "user does not exist". Check the LDAP result
+	# code, not the diagnostic message — a failure such as noSuchObject (32)
+	# carries a non-zero code but often an empty message — so getUserEntry can
+	# tell a genuine error apart from a clean miss (a 0-result search is code 0).
+	if ( $mesg->code ) {
+		$self->{error}       = 32;
+		$self->{errorString} = 'Searching for the user "' . $user . '" failed: ' . $mesg->error;
+		return undef;
+	}
 	return $mesg->pop_entry;
-}
+} ## end sub _getLDAPUserEntry
 
 # Wrappers around POSIX NSS lookups that honour the NSScheck config setting.
 # When NSScheck is false these are no-ops that return all-undef, preventing
@@ -394,7 +411,7 @@ sub addGroup {
 	my ($nss_gbyid) = $self->_nssGroupByGID( $args{gid} );
 	my $gid_ldap = $ldap->search(
 		base   => $self->{ini}->{''}->{groupbase},
-		filter => '(gidNumber=' . $args{gid} . ')',
+		filter => '(gidNumber=' . escape_filter_value( $args{gid} ) . ')',
 	);
 	if ( defined($nss_gbyid) || $gid_ldap->count > 0 ) {
 		$self->{error}       = 20;
@@ -403,37 +420,27 @@ sub addGroup {
 		return undef;
 	}
 
-	#initiates the Net::LDAP::posixGroup
-	my $entrycreator = Net::LDAP::posixGroup->new( baseDN => $self->{ini}->{''}->{groupbase} );
-	if ( ( !defined($entrycreator) ) || ( defined( $entrycreator->{error} ) ) ) {
-		$self->{error} = 12;
-		if ( !defined($entrycreator) ) {
-			$self->{errorString} = 'Net::LDAP::posixGroup->create returned a undefined object';
-		} else {
-			$self->{errorString}
-				= 'Net::LDAP::posixGroup->create errored. error="'
-				. $entrycreator->{error}
-				. '" errorString="'
-				. $entrycreator->{errorString} . '"';
-		}
+	# builds the posixGroup entry; primary selects the RDN attribute (cn or gid)
+	my $groupPrimary = $self->{ini}->{''}->{groupPrimary};
+	$groupPrimary = 'cn' if ( !defined($groupPrimary) );
+	my $group_rdn;
+	if ( $groupPrimary eq 'cn' ) {
+		$group_rdn = 'cn=' . $args{group};
+	} elsif ( $groupPrimary eq 'gid' ) {
+		$group_rdn = 'gid=' . $args{gid};
+	} else {
+		$self->{error}       = 12;
+		$self->{errorString} = 'groupPrimary, "' . $groupPrimary . '", is not a valid value (cn or gid)';
 		$self->warn;
 		return undef;
-	} ## end if ( ( !defined($entrycreator) ) || ( defined...))
-	my $entry = $entrycreator->create(
-		name    => $args{group},
-		gid     => $args{gid},
-		primary => $self->{ini}->{''}->{groupPrimary},
+	}
+	my $entry = Net::LDAP::Entry->new;
+	$entry->dn( $group_rdn . ',' . $self->{ini}->{''}->{groupbase} );
+	$entry->add(
+		objectClass => [ 'posixGroup', 'top' ],
+		gidNumber   => [ $args{gid} ],
+		cn          => [ $args{group} ],
 	);
-	if ( defined( $entrycreator->{error} ) ) {
-		$self->{error} = 12;
-		$self->{errorString}
-			= 'Net::LDAP::posixGroup->create errored. error="'
-			. $entrycreator->{error}
-			. '" errorString="'
-			. $entrycreator->{errorString} . '"';
-		$self->warn;
-		return undef;
-	} ## end if ( defined( $entrycreator->{error} ) )
 
 	#dump it if asked
 	if ( $args{dump} ) {
@@ -450,6 +457,7 @@ sub addGroup {
 			},
 			\%args
 		);
+		return undef if $self->error;
 	} ## end if ( defined( $self->{ini}->{''}->{pluginAddGroup...}))
 
 	#add it
@@ -579,6 +587,10 @@ sub addUser {
 		return undef;
 	}
 
+	# The collision check is advisory; clear any search error it recorded so it
+	# does not leak into the add below.
+	$self->errorblank;
+
 	#make sure we have gecos
 	if ( !defined( $args{gecos} ) ) {
 		$args{gecos} = $args{user};
@@ -640,15 +652,39 @@ sub addUser {
 	$args{home} = $self->{ini}->{''}->{HOMEproto};
 	$args{home} =~ s/\%\%USERNAME\%\%/$args{user}/g;
 
-	#initiates the Net::LDAP::posixAccount
-	my $entrycreator = Net::LDAP::posixAccount->new( baseDN => $self->{ini}->{''}->{userbase} );
-	my $entry        = $entrycreator->create(
-		name       => $args{user},
-		uid        => $args{uid},
-		gid        => $args{gid},
-		home       => $args{home},
-		loginShell => $args{shell},
-		primary    => $self->{ini}->{''}->{userPrimary},
+	# builds the posixAccount entry
+	my $cn    = $args{user};
+	my $gecos = defined( $args{gecos} ) ? $args{gecos} : $args{user};
+	my $shell = defined( $args{shell} ) ? $args{shell} : '/sbin/nologin';
+
+	# primary selects the RDN attribute (uid, cn, or uidNumber)
+	my $userPrimary = $self->{ini}->{''}->{userPrimary};
+	$userPrimary = 'uid' if ( !defined($userPrimary) );
+	my $user_rdn;
+	if ( $userPrimary eq 'uid' ) {
+		$user_rdn = 'uid=' . $args{user};
+	} elsif ( $userPrimary eq 'uidNumber' ) {
+		$user_rdn = 'uidNumber=' . $args{uid};
+	} elsif ( $userPrimary eq 'cn' ) {
+		$user_rdn = 'cn=' . $cn;
+	} else {
+		$self->{error}       = 12;
+		$self->{errorString} = 'userPrimary, "' . $userPrimary . '", is not a valid value (uid, cn, or uidNumber)';
+		$self->warn;
+		return undef;
+	}
+	my $entry = Net::LDAP::Entry->new;
+	$entry->dn( $user_rdn . ',' . $self->{ini}->{''}->{userbase} );
+	$entry->add(
+		objectClass   => [ 'top', 'account', 'posixAccount' ],
+		uidNumber     => [ $args{uid} ],
+		gidNumber     => [ $args{gid} ],
+		uid           => [ $args{user} ],
+		homeDirectory => [ $args{home} ],
+		gecos         => [$gecos],
+		loginShell    => [$shell],
+		cn            => [$cn],
+		description   => [$gecos],
 	);
 
 	#call a plugin if needed
@@ -661,6 +697,7 @@ sub addUser {
 			},
 			\%args
 		);
+		return undef if $self->error;
 	} ## end if ( defined( $self->{ini}->{''}->{pluginAddUser...}))
 
 	#add it
@@ -736,17 +773,50 @@ sub addUser {
 
 =head2 connect
 
-This forms a LDAP connection using the information in
-config file.
+This returns a bound LDAP connection using the information in the config
+file. The connection is created on first use and then cached on the object,
+so one TCP connect, optional StartTLS, and bind serve every subsequent call
+rather than being repeated per method call. Before reuse the cached
+connection is revalidated — cheaply on every call, and with a RootDSE search
+once it has sat idle — and transparently re-established when it has gone
+away or the object has been carried across a fork.
 
     my $ldap=$pt->connect;
 
 =cut
 
+# How long (seconds) a cached connection may sit idle before it must prove
+# itself with a RootDSE search instead of just a socket check. A server-side
+# close is not visible to getpeername until the EOF is read, so an idle
+# connection cannot be trusted on the socket check alone.
+my $ldap_connection_idle_revalidate_seconds = 10;
+
 sub connect {
 	my $self = $_[0];
 
 	$self->errorblank;
+
+	# Reuse the cached bound connection when possible. The PID check keeps a
+	# socket from being shared across forked workers.
+	my $cached = $self->{ldapConnection};
+	if ( $cached && ( $self->{ldapConnectionPid} // 0 ) == $$ ) {
+		my $socket = $cached->socket;
+		my $alive  = ( $socket && $socket->connected ) ? 1 : 0;
+
+		if ( $alive
+			&& ( time() - ( $self->{ldapConnectionLastUsed} // 0 ) ) > $ldap_connection_idle_revalidate_seconds )
+		{
+			my $mesg
+				= eval { $cached->search( base => '', scope => 'base', filter => '(objectClass=*)', attrs => ['1.1'] ) };
+			$alive = ( $mesg && !$mesg->code ) ? 1 : 0;
+		}
+
+		if ($alive) {
+			$self->{ldapConnectionLastUsed} = time();
+			return $cached;
+		}
+	} ## end if ( $cached && ( $self->{ldapConnectionPid...}))
+	delete $self->{ldapConnection};
 
 	#try to connect
 	my $ldap = Net::LDAP->new( $self->{ini}->{''}->{server}, port => $self->{ini}->{''}->{port} );
@@ -785,6 +855,10 @@ sub connect {
 		$self->warn;
 		return undef;
 	}
+
+	$self->{ldapConnection}         = $ldap;
+	$self->{ldapConnectionPid}      = $$;
+	$self->{ldapConnectionLastUsed} = time();
 
 	return $ldap;
 } ## end sub connect
@@ -834,6 +908,7 @@ sub deleteGroup {
 				group => $group,
 			}
 		);
+		return undef if $self->error;
 	} ## end if ( defined( $self->{ini}->{''}->{pluginDeleteGroup...}))
 
 	#delete the entry
@@ -924,7 +999,7 @@ sub deleteUser {
 	#check if the primary group exists in LDAP
 	my $gname_mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{groupbase},
-		filter => '(&(objectClass=posixGroup)(gidNumber=' . $gid . '))',
+		filter => '(&(objectClass=posixGroup)(gidNumber=' . escape_filter_value($gid) . '))',
 	);
 	my $gname_entry = $gname_mesg->pop_entry;
 	my $gname       = defined($gname_entry) ? $gname_entry->get_value('cn') : undef;
@@ -955,6 +1030,7 @@ sub deleteUser {
 			},
 			\%args
 		);
+		return undef if $self->error;
 	} ## end if ( defined( $self->{ini}->{''}->{pluginDeleteUser...}))
 
 	#delete the entry
@@ -1102,6 +1178,19 @@ of.
                                  user=>'someUser',
                                  });
 
+=head4 attrs
+
+Optional arrayref of attribute names to fetch. Only needed to ask for an
+operational attribute such as C<entryUUID>, which a directory will not return
+unless it is named. Such a list must include C<'*'> as well, or the ordinary
+user attributes are dropped along with everything else unnamed. Omitted, the
+search takes the server default.
+
+    my $entry=$pt->getUserEntry({
+                                 user  => 'someUser',
+                                 attrs => [ '*', 'entryUUID' ],
+                                 });
+
 =cut
 
 sub getUserEntry {
@@ -1124,13 +1213,18 @@ sub getUserEntry {
 	#connect to the LDAP server
 	my $ldap = $self->connect();
 
-	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user} );
+	my $entry = $self->_getLDAPUserEntry( $ldap, $args{user}, $args{attrs} );
 	if ( !defined($entry) ) {
-		$self->{error}       = 17;
-		$self->{errorString} = 'The user "' . $args{user} . '" does not exists';
+		# _getLDAPUserEntry sets an error (32) on a genuine search failure; only
+		# fall back to "does not exist" (17) when the miss was clean, so a real
+		# LDAP/filter error is not masked as a plain not-found.
+		if ( !$self->{error} ) {
+			$self->{error}       = 17;
+			$self->{errorString} = 'The user "' . $args{user} . '" does not exists';
+		}
 		$self->warn;
 		return undef;
-	}
+	} ## end if ( !defined($entry) )
 
 	return $entry;
 } ## end sub getUserEntry
@@ -1208,6 +1302,7 @@ sub groupAddUser {
 			},
 			\%args
 		);
+		return undef if $self->error;
 	} ## end if ( defined( $self->{ini}->{''}->{pluginGroupAddUser...}))
 
 	#update the entry
@@ -1322,6 +1417,7 @@ sub groupGIDchange {
 			},
 			\%args
 		);
+		return undef if $self->error;
 	} ## end if ( defined( $self->{ini}->{''}->{pluginGroupGIDchange...}))
 
 	#update the entry
@@ -1357,7 +1453,7 @@ sub groupGIDchange {
 	#we now do another search for the purpose of updating any users with the old GID
 	my $mesg3 = $ldap->search(
 		base   => $self->{ini}->{''}->{userbase},
-		filter => '(&(objectClass=posixAccount) (gidNumber=' . $gid . '))'
+		filter => '(&(objectClass=posixAccount) (gidNumber=' . escape_filter_value($gid) . '))'
 	);
 	if ( $mesg3->{errorMessage} ne '' ) {
 		$self->{error} = 37;
@@ -1552,6 +1648,7 @@ sub groupRemoveUser {
 			},
 			\%args
 		);
+		return undef if $self->error;
 	} ## end if ( defined( $self->{ini}->{''}->{pluginGroupRemoveUser...}))
 
 	#update the entry
@@ -1649,6 +1746,10 @@ sub groupClean {
 
 				$int++;
 			} ## end while ( defined( $members[$int] ) )
+
+			# The per-member existence checks are cleanup lookups; clear any
+			# search error they recorded so it does not leak past this loop.
+			$self->errorblank;
 
 			#if it changed, update it
 			if ($changed) {
@@ -2059,7 +2160,11 @@ sub plugin {
 	my $int = 0;
 	while ( defined( $plugins[$int] ) ) {
 		my %returned;
-		my $run = 'use ' . $plugins[$int] . ';' . "\n" . 'my %returned=' . $plugins[$int] . '->plugin(\%opts, \%args);';
+		# The eval must assign to the enclosing lexical %returned — a 'my'
+		# inside the eval string would declare a shadowing copy and make the
+		# $returned{error} check below always see an empty hash, silently
+		# discarding plugin-reported errors.
+		my $run = 'use ' . $plugins[$int] . ';' . "\n" . '%returned=' . $plugins[$int] . '->plugin(\%opts, \%args);';
 
 		#run it
 		my $ran = eval($run);
@@ -2120,7 +2225,7 @@ sub removeUserFromGroups {
 	#search and get the first entry
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{groupbase},
-		filter => '(&(objectClass=posixGroup) (memberUid=' . $user . '))'
+		filter => '(&(objectClass=posixGroup) (memberUid=' . escape_filter_value($user) . '))'
 	);
 	my $entry = $mesg->pop_entry;
 
@@ -2226,29 +2331,35 @@ sub addNetgroup {
 		return undef;
 	}
 
-	my $creator = Net::LDAP::nisNetgroup->new( baseDN => $self->{ini}->{''}->{netgroupbase} );
-	if ( !defined($creator) ) {
-		$self->{error}       = 12;
-		$self->{errorString} = 'Net::LDAP::nisNetgroup->new returned undef: ' . ( Net::LDAP::nisNetgroup->error // '' );
-		$self->warn;
-		return undef;
+	my @triples = defined( $args{triples} ) ? @{ $args{triples} } : ();
+	my @members = defined( $args{members} ) ? @{ $args{members} } : ();
+
+	# validate each triple before building the entry
+	for my $triple (@triples) {
+		if ( $triple !~ /^\([^,]*,[^,]*,[^,]*\)$/ ) {
+			$self->{error} = 12;
+			$self->{errorString}
+				= 'triple "' . $triple . '" is not a valid nisNetgroupTriple; expected (hostname,username,domainname)';
+			$self->warn;
+			return undef;
+		}
 	}
 
-	my %create_args = (
-		name    => $args{group},
-		triples => $args{triples} // [],
-		members => $args{members} // [],
+	# builds the nisNetgroup entry
+	my $entry = Net::LDAP::Entry->new;
+	$entry->dn( 'cn=' . $args{group} . ',' . $self->{ini}->{''}->{netgroupbase} );
+	$entry->add(
+		objectClass => [ 'nisNetgroup', 'top' ],
+		cn          => [ $args{group} ],
 	);
-	if ( defined( $args{description} ) && $args{description} ne '' ) {
-		$create_args{description} = $args{description};
+	for my $triple (@triples) {
+		$entry->add( nisNetgroupTriple => [$triple] );
 	}
-
-	my $entry = $creator->create(%create_args);
-	if ( !defined($entry) ) {
-		$self->{error}       = 12;
-		$self->{errorString} = 'Net::LDAP::nisNetgroup->create returned undef: ' . ( $creator->errorString // '' );
-		$self->warn;
-		return undef;
+	for my $member (@members) {
+		$entry->add( memberNisNetgroup => [$member] );
+	}
+	if ( defined( $args{description} ) && $args{description} ne '' ) {
+		$entry->add( description => [ $args{description} ] );
 	}
 
 	my $ldap     = $self->connect();
@@ -2296,7 +2407,7 @@ sub deleteNetgroup {
 	my $ldap = $self->connect();
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{netgroupbase},
-		filter => '(&(objectClass=nisNetgroup)(cn=' . $args{group} . '))'
+		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 27;
@@ -2399,7 +2510,7 @@ sub getNetgroupEntry {
 	my $ldap = $self->connect();
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{netgroupbase},
-		filter => '(&(objectClass=nisNetgroup)(cn=' . $args{group} . '))'
+		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 27;
@@ -2457,7 +2568,7 @@ sub netgroupDescriptionChange {
 	my $ldap = $self->connect();
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{netgroupbase},
-		filter => '(&(objectClass=nisNetgroup)(cn=' . $args{group} . '))'
+		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 27;
@@ -2536,7 +2647,7 @@ sub netgroupTripleAdd {
 	my $ldap = $self->connect();
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{netgroupbase},
-		filter => '(&(objectClass=nisNetgroup)(cn=' . $args{group} . '))'
+		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 27;
@@ -2610,7 +2721,7 @@ sub netgroupTripleRemove {
 	my $ldap = $self->connect();
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{netgroupbase},
-		filter => '(&(objectClass=nisNetgroup)(cn=' . $args{group} . '))'
+		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 27;
@@ -2684,7 +2795,7 @@ sub netgroupMemberAdd {
 	my $ldap = $self->connect();
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{netgroupbase},
-		filter => '(&(objectClass=nisNetgroup)(cn=' . $args{group} . '))'
+		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 27;
@@ -2758,7 +2869,7 @@ sub netgroupMemberRemove {
 	my $ldap = $self->connect();
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{netgroupbase},
-		filter => '(&(objectClass=nisNetgroup)(cn=' . $args{group} . '))'
+		filter => '(&(objectClass=nisNetgroup)(cn=' . escape_filter_value( $args{group} ) . '))'
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 27;
@@ -2905,9 +3016,10 @@ sub readConfig {
 	if ( !defined( $ini->{''}->{netgroupbase} ) ) {
 		$ini->{''}->{netgroupbase} = '';
 	}
-	if ( !defined( $ini->{''}->{websecret} ) ) {
-		$ini->{''}->{websecret} = 'nisaba_change_me';
-	}
+	# NOTE: websecret is intentionally NOT defaulted. The web apps sign session
+	# cookies with it and refuse to start without an explicitly configured value
+	# (see App::Nisaba::WebSecret); defaulting it here to a known string would
+	# reintroduce a predictable, forgeable session secret.
 	if ( !defined( $ini->{''}->{totpissuer} ) ) {
 		$ini->{''}->{totpissuer} = 'Nisaba';
 	}
@@ -3041,6 +3153,7 @@ sub userGECOSchange {
 			},
 			\%args
 		);
+		return undef if $self->error;
 	} ## end if ( defined( $self->{ini}->{''}->{pluginUserGECOSchange...}))
 
 	#update the entry
@@ -3143,6 +3256,7 @@ sub userShellChange {
 			},
 			\%args
 		);
+		return undef if $self->error;
 	} ## end if ( defined( $self->{ini}->{''}->{pluginUserShellChange...}))
 
 	#update the entry
@@ -3245,6 +3359,7 @@ sub userHomeChange {
 			},
 			\%args
 		);
+		return undef if $self->error;
 	} ## end if ( defined( $self->{ini}->{''}->{pluginUserHomeChange...}))
 
 	#update the entry
@@ -3400,6 +3515,7 @@ sub userSetPass {
 			},
 			\%args
 		);
+		return undef if $self->error;
 	} else {
 		return 1;
 	}
@@ -3552,7 +3668,7 @@ sub userGIDchange {
 	#check if the target group (by GID) exists in LDAP
 	my $new_grp_mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{groupbase},
-		filter => '(&(objectClass=posixGroup)(gidNumber=' . $args{gid} . '))',
+		filter => '(&(objectClass=posixGroup)(gidNumber=' . escape_filter_value( $args{gid} ) . '))',
 	);
 	if ( !defined( $new_grp_mesg->pop_entry ) ) {
 		$self->{error}       = 14;
@@ -3574,6 +3690,7 @@ sub userGIDchange {
 			},
 			\%args
 		);
+		return undef if $self->error;
 	} ## end if ( defined( $self->{ini}->{''}->{pluginUserGIDchange...}))
 
 	#update the entry
@@ -3684,6 +3801,7 @@ sub userUIDchange {
 			},
 			\%args
 		);
+		return undef if $self->error;
 	} ## end if ( defined( $self->{ini}->{''}->{pluginUserUIDchange...}))
 
 	#update the entry
@@ -6023,7 +6141,7 @@ sub userVerifyPassword {
 
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{userbase},
-		filter => '(uid=' . $args{user} . ')',
+		filter => '(uid=' . escape_filter_value( $args{user} ) . ')',
 		attrs  => ['dn'],
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
@@ -6114,7 +6232,7 @@ sub userSetPassSelf {
 
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{userbase},
-		filter => '(uid=' . $args{user} . ')',
+		filter => '(uid=' . escape_filter_value( $args{user} ) . ')',
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 32;
@@ -6198,7 +6316,7 @@ sub userSelfInfo {
 
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{userbase},
-		filter => '(uid=' . $args{user} . ')',
+		filter => '(uid=' . escape_filter_value( $args{user} ) . ')',
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 32;
@@ -6285,7 +6403,7 @@ sub userSSHPublicKeyAddSelf {
 
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{userbase},
-		filter => '(uid=' . $args{user} . ')',
+		filter => '(uid=' . escape_filter_value( $args{user} ) . ')',
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 32;
@@ -6370,7 +6488,7 @@ sub userSSHPublicKeyRemoveSelf {
 
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{userbase},
-		filter => '(uid=' . $args{user} . ')',
+		filter => '(uid=' . escape_filter_value( $args{user} ) . ')',
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 32;
@@ -6443,7 +6561,7 @@ sub userConvertToLdapPublicKeySelf {
 
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{userbase},
-		filter => '(uid=' . $args{user} . ')',
+		filter => '(uid=' . escape_filter_value( $args{user} ) . ')',
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 32;
@@ -7509,7 +7627,7 @@ sub groupConvertToMfa {
 
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{groupbase},
-		filter => '(cn=' . $args{group} . ')',
+		filter => '(cn=' . escape_filter_value( $args{group} ) . ')',
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 27;
@@ -7584,7 +7702,7 @@ sub groupMfaRequiredSet {
 
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{groupbase},
-		filter => '(cn=' . $args{group} . ')',
+		filter => '(cn=' . escape_filter_value( $args{group} ) . ')',
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 27;
@@ -7656,7 +7774,7 @@ sub groupMfaGracePeriodSet {
 
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{groupbase},
-		filter => '(cn=' . $args{group} . ')',
+		filter => '(cn=' . escape_filter_value( $args{group} ) . ')',
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 27;
@@ -7730,7 +7848,7 @@ sub groupMfaInfoGet {
 
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{groupbase},
-		filter => '(cn=' . $args{group} . ')',
+		filter => '(cn=' . escape_filter_value( $args{group} ) . ')',
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
 		$self->{error}       = 27;
@@ -8896,6 +9014,123 @@ sub oidcbaseConfigured {
 		: 0;
 }
 
+=head2 getOIDCProviderEntry
+
+Returns the L<Net::LDAP::Entry> holding the OpenID Provider's own signing
+key set (the C<oidcProvider> entry under C<oidcbase>), or undef when the
+provider has not been given one yet.
+
+The signing key belongs to the provider rather than to any client: every
+relying party validates against the single key set named by the discovery
+document, so it will accept a token signed by any key in that set. Issuing a
+key per client would give no isolation at all while multiplying the number of
+private keys able to forge a token for every other client.
+
+    my $entry = $pt->getOIDCProviderEntry;
+    my $jwks  = $entry ? $entry->get_value('oidcProviderJwks') : undef;
+
+=cut
+
+sub getOIDCProviderEntry {
+	my $self = $_[0];
+
+	$self->errorblank;
+
+	if ( !$self->oidcbaseConfigured ) {
+		$self->{error}       = 97;
+		$self->{errorString} = 'oidcbase is not configured';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $mesg = $ldap->search(
+		base   => $self->{ini}->{''}->{oidcbase},
+		filter => '(objectClass=oidcProvider)',
+		scope  => 'one',
+	);
+	if ( $mesg->{errorMessage} ne '' ) {
+		$self->{error}       = 32;
+		$self->{errorString} = 'Search for the OIDC provider entry failed: ' . $mesg->{errorMessage};
+		$self->warn;
+		return undef;
+	}
+
+	return $mesg->pop_entry;
+} ## end sub getOIDCProviderEntry
+
+=head2 setOIDCProviderJwks
+
+Stores the OpenID Provider's signing key set, creating the C<oidcProvider>
+entry under C<oidcbase> when it does not exist yet.
+
+=head3 args hash
+
+=head4 jwks
+
+The JWK Set as a JSON string, including private key material. Required.
+
+    $pt->setOIDCProviderJwks({ jwks => $jwks_json });
+
+Returns 1 on success, undef on error.
+
+=cut
+
+sub setOIDCProviderJwks {
+	my $self = $_[0];
+	my %args;
+	if ( defined( $_[1] ) ) { %args = %{ $_[1] } }
+
+	$self->errorblank;
+
+	if ( !defined( $args{jwks} ) || $args{jwks} eq '' ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'No JWK Set specified';
+		$self->warn;
+		return undef;
+	}
+
+	if ( !$self->oidcbaseConfigured ) {
+		$self->{error}       = 97;
+		$self->{errorString} = 'oidcbase is not configured';
+		$self->warn;
+		return undef;
+	}
+
+	my $ldap = $self->connect();
+	return undef if $self->error;
+
+	my $entry = $self->getOIDCProviderEntry;
+	return undef if $self->error;
+	$self->errorblank;
+
+	my $mesg;
+	if ( defined($entry) ) {
+		$mesg = $ldap->modify( $entry->dn, replace => { oidcProviderJwks => $args{jwks} } );
+	} else {
+		my $dn = 'cn=provider,' . $self->{ini}->{''}->{oidcbase};
+		$mesg = $ldap->add(
+			$dn,
+			attrs => [
+				objectClass      => 'oidcProvider',
+				cn               => 'provider',
+				oidcProviderJwks => $args{jwks},
+			]
+		);
+	} ## end else [ if ( defined($entry) ) ]
+
+	if ( $mesg->is_error ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'Failed to store the OIDC provider signing keys: ' . $mesg->error_text;
+		$self->warn;
+		return undef;
+	}
+
+	return 1;
+} ## end sub setOIDCProviderJwks
+
 =head2 getOIDCClients
 
 Returns an arrayref of L<Net::LDAP::Entry> objects for all
@@ -8983,7 +9218,7 @@ sub getOIDCClientEntry {
 
 	my $mesg = $ldap->search(
 		base   => $self->{ini}->{''}->{oidcbase},
-		filter => '(&(objectClass=oidcRelyingParty)(oidcClientId=' . $args{clientId} . '))',
+		filter => '(&(objectClass=oidcRelyingParty)(oidcClientId=' . escape_filter_value( $args{clientId} ) . '))',
 		scope  => 'one',
 	);
 	if ( $mesg->{errorMessage} ne '' ) {
@@ -9065,7 +9300,7 @@ sub addOIDCClient {
 	}
 	$self->errorblank;
 
-	my $dn = 'oidcClientId=' . $args{clientId} . ',' . $self->{ini}->{''}->{oidcbase};
+	my $dn = 'oidcClientId=' . escape_dn_value( $args{clientId} ) . ',' . $self->{ini}->{''}->{oidcbase};
 
 	my @attrs = (
 		objectClass  => 'oidcRelyingParty',
@@ -9514,8 +9749,9 @@ Connecting to the LDAP server failed.
 
 =head2 12, posixGroupFailed
 
-Net::LDAP::posixGroup or Net::LDAP::nisNetgroup failed (e.g. constructor
-returned undef or create failed).
+Building a posixGroup, posixAccount, or nisNetgroup entry failed (e.g.
+C<groupPrimary>/C<userPrimary> is set to an invalid value, or a supplied
+nisNetgroupTriple is malformed).
 
 =head2 13, ldapBindFailed
 

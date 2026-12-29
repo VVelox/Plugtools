@@ -18,7 +18,9 @@ my %WriteMakefileArgs = (
 	EXE_FILES   => [
 		'src_bin/plgadd', 'src_bin/plgclean', 'src_bin/plgmod',  'src_bin/plgrm',
 		'src_bin/pluadd', 'src_bin/plumod',   'src_bin/plupass', 'src_bin/plurm',
+		'src_bin/plngmod',
 		'src_bin/mojo_nisaba',
+		'src_bin/mojo_nisaba_selfservice',
 		'src_bin/mojo_nisaba_sso',
 	],
 	CONFIGURE_REQUIRES => {
@@ -26,15 +28,17 @@ my %WriteMakefileArgs = (
 		'File::ShareDir::Install' => '0',
 	},
 	TEST_REQUIRES => {
-		'Test::More' => '0',
+		'Test::More'              => '0',
+		'Crypt::JWT'              => '0',
+		'Net::LDAP::Server::Test' => '0',
+		'Net::LDAP::Server'       => '0',
+		'Test::OpenLDAP'          => '0',
 	},
 	PREREQ_PM => {
 		'Test::More'                        => 0,
 		'File::BaseDir'                     => 0,
 		'Config::IniHash'                   => 0,
 		'Net::LDAP'                         => 0,
-		'Net::LDAP::posixAccount'           => 0,
-		'Net::LDAP::posixGroup'             => 0,
 		'Term::ReadKey'                     => 0,
 		'Net::LDAP::Extension::SetPassword' => 0,
 		'String::ShellQuote'                => 0,

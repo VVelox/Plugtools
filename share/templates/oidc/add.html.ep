@@ -8,10 +8,11 @@
   </ol>
 </nav>
 
-<div class="card" style="max-width:650px">
+<div class="card mw-650px">
   <div class="card-header"><strong>Register OIDC Client</strong></div>
   <div class="card-body">
     <form method="post" action="/oidc">
+      <%= csrf_field %>
 
       <div class="mb-3">
         <label class="form-label">Client Name</label>
@@ -23,8 +24,8 @@
       <div class="mb-3">
         <label class="form-label">Redirect URIs</label>
         <textarea name="redirectURIs" class="form-control" rows="3"
-                  placeholder="One URI per line"></textarea>
-        <div class="form-text">Allowed callback URIs. The client must redirect to one of these after authorization.</div>
+                  placeholder="One URI per line" required></textarea>
+        <div class="form-text">Allowed callback URIs, one per line — at least one is required. The client must redirect to one of these after authorization.</div>
       </div>
 
       <div class="row mb-3">
@@ -32,9 +33,13 @@
           <label class="form-label">Signing Algorithm</label>
           <select name="signingAlg" class="form-select">
             <option value="RS256" selected>RS256</option>
-            <option value="HS256">HS256</option>
           </select>
-          <div class="form-text"><code>RS256</code> uses the server's RSA key. <code>HS256</code> uses the client secret (HMAC).</div>
+          <div class="form-text">
+            ID tokens are signed with the provider's RSA key, published at
+            <code>/jwks</code>. Relying parties fetch it from the discovery
+            document; no shared secret is involved, so only this provider can
+            issue a token in your users' names.
+          </div>
         </div>
         <div class="col">
           <label class="form-label">Client Type</label>
@@ -65,13 +70,16 @@
             <label class="form-label">Scopes</label>
             <input type="text" name="scopes" class="form-control"
                    placeholder="openid profile email" value="openid">
-            <div class="form-text">Space-separated. <code>openid</code> is required for OIDC.</div>
+            <div class="form-text">Space-separated <strong>allow-list</strong>: the client may only request
+              scopes listed here (<code>openid</code> is always permitted). Include every scope the
+              application will ask for, e.g. <code>profile email</code>.</div>
           </div>
           <div class="col">
             <label class="form-label">Grant Types</label>
             <input type="text" name="grantTypes" class="form-control"
                    placeholder="authorization_code refresh_token" value="authorization_code">
-            <div class="form-text">Space-separated. Common: <code>authorization_code</code>, <code>refresh_token</code>.</div>
+            <div class="form-text">Space-separated. Add <code>refresh_token</code> to issue refresh tokens
+              (rotated on every use) alongside <code>authorization_code</code>.</div>
           </div>
         </div>
 
@@ -93,15 +101,11 @@
               <option value="web" selected>web</option>
               <option value="native">native</option>
             </select>
-            <div class="form-text"><code>web</code> for browser apps, <code>native</code> for mobile/desktop.</div>
-          </div>
-          <div class="col">
-            <label class="form-label">Subject Type</label>
-            <select name="subjectType" class="form-select">
-              <option value="public" selected>public</option>
-              <option value="pairwise">pairwise</option>
-            </select>
-            <div class="form-text"><code>public</code> uses the same <code>sub</code> for all clients. <code>pairwise</code> gives each client a unique <code>sub</code>.</div>
+            <div class="form-text">
+              <code>web</code> for browser apps — redirect URIs must be
+              <code>https</code> and not localhost. <code>native</code> for
+              mobile/desktop, which may use a loopback or private-use scheme.
+            </div>
           </div>
         </div>
 
@@ -125,3 +129,4 @@
     </form>
   </div>
 </div>
+

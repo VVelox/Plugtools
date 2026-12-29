@@ -1,71 +1,21 @@
 package App::Nisaba::Web;
 
 use Mojo::Base 'Mojolicious';
-use File::ShareDir qw(dist_dir);
-use App::Nisaba;
-use Mojo::URL;
+use App::Nisaba::WebUtil ();
 
 our $VERSION = '0.0.1';
 
 sub startup {
 	my $self = shift;
 
-	my $share = dist_dir('App-Nisaba');
-	push @{ $self->renderer->paths }, "$share/templates";
-	push @{ $self->static->paths },   "$share/public";
+	# Templates, App::Nisaba instance, session secret and cookie hardening,
+	# pt/pt_call helpers, CSRF, rate limiting, and Hypnotoad tuning — shared
+	# with the other Nisaba web apps.
+	App::Nisaba::WebUtil::install_common_startup( $self, app_description => 'App::Nisaba::Web (admin portal)' );
 
-	# Shared App::Nisaba instance. Config path via $ENV{NISABA_CONFIG} or default.
-	my %pt_args;
-	$pt_args{config} = $ENV{NISABA_CONFIG} if $ENV{NISABA_CONFIG};
-	my $pt = App::Nisaba->new( \%pt_args );
-
-	# Session secret — read from config, fall back to env, fall back to default
-	$self->secrets( [ $pt->{ini}->{''}->{websecret} // $ENV{NISABA_SECRET} // 'nisaba_change_me_in_production' ] );
-
-	# Helper to access the App::Nisaba instance
-	$self->helper( pt => sub { $pt } );
-
-	# Helper to call a pt method and return an error string (empty = success)
-	$self->helper(
-		pt_call => sub {
-			my ( $c, $code ) = @_;
-			eval { $code->() };
-			return $@ if $@;
-			if ( $c->pt->error ) {
-				return $c->pt->errorString || ( 'Error code ' . $c->pt->error );
-			}
-			return '';
-		}
-	);
-
-	# Helper: passkey login is available when the passkey schema is loaded
-	$self->helper(
-		passkey_login_available => sub {
-			my ($c) = @_;
-			return eval { $c->pt->passkeySchemaAvailable } ? 1 : 0;
-		}
-	);
-
-	# Referer check: every POST must originate from the same host.
-	$self->hook(
-		before_dispatch => sub {
-			my $c = shift;
-			return unless $c->req->method eq 'POST';
-
-			my $referer = $c->req->headers->referrer;
-			unless ($referer) {
-				$c->render( text => 'Forbidden: missing Referer header', status => 403 );
-				return;
-			}
-
-			my $ref_host = Mojo::URL->new($referer)->host // '';
-			my $req_host = $c->req->url->to_abs->host     // '';
-			unless ( $ref_host eq $req_host ) {
-				$c->render( text => 'Forbidden: Referer host mismatch', status => 403 );
-				return;
-			}
-		}
-	);
+	# The SSO app's grant store, so deleting an OIDC client can take its
+	# outstanding grants with it.
+	App::Nisaba::WebUtil::install_sso_storage($self);
 
 	my $r = $self->routes;
 
@@ -120,9 +70,11 @@ sub startup {
 	$auth->post('/netgroups/:group')->to('netgroups#update')->name('netgroups_update');
 	$auth->post('/netgroups/:group/delete')->to('netgroups#delete')->name('netgroups_delete');
 
-	# OIDC clients — /oidc/add before /oidc/:clientId to avoid collision
+	# OIDC clients — /oidc/add and /oidc/provider-keys before /oidc/:clientId
+	# to avoid collision
 	$auth->get('/oidc')->to('o_i_d_c#index')->name('oidc_index');
 	$auth->get('/oidc/add')->to('o_i_d_c#add')->name('oidc_add');
+	$auth->post('/oidc/provider-keys')->to('o_i_d_c#provider_keys')->name('oidc_provider_keys');
 	$auth->post('/oidc')->to('o_i_d_c#create')->name('oidc_create');
 	$auth->get('/oidc/:clientId')->to('o_i_d_c#show')->name('oidc_show');
 	$auth->post('/oidc/:clientId')->to('o_i_d_c#update')->name('oidc_update');

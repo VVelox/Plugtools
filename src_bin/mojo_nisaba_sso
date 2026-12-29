@@ -33,9 +33,34 @@ mojo_nisaba_sso - OpenID Connect SSO provider for App::Nisaba
 
 =head1 DESCRIPTION
 
-Starts the App::Nisaba OpenID Connect SSO provider. This application
-implements the OIDC Authorization Code flow with PKCE support, providing
-a login/consent UI backed by LDAP user accounts.
+Starts the App::Nisaba OpenID Connect SSO provider, a login/consent UI
+backed by LDAP user accounts. It implements:
+
+=over 4
+
+=item * The OIDC Authorization Code flow, with PKCE (S256, mandatory for
+public clients).
+
+=item * Refresh tokens (rotated on every use) for clients registered for
+the C<refresh_token> grant type.
+
+=item * Token revocation (RFC 7009) and introspection (RFC 7662).
+
+=item * OIDC C<prompt> and C<max_age> handling, including C<prompt=none>
+silent authentication, and C<id_token_hint> — a request naming a different
+End-User than the session holds is not answered as that session's user.
+
+=item * RFC 9207: every authorization response names the issuer, so a relying
+party talking to more than one provider cannot be fed a code from another.
+
+=item * Per-user remembered consent ("remember this decision"), so
+returning users and silent renewals skip the consent screen.
+
+=item * RP-initiated logout, RS256 ID-token signing with the provider's own key
+and key rotation, and brute-force rate limiting on the authentication and token
+endpoints.
+
+=back
 
 Standard OIDC endpoints:
 
@@ -43,7 +68,11 @@ Standard OIDC endpoints:
     /authorize                          Authorization endpoint
     /token                              Token endpoint
     /userinfo                           UserInfo endpoint
+    /jwks                               JSON Web Key Set (provider public keys)
+    /revoke                             Token revocation (RFC 7009)
+    /introspect                         Token introspection (RFC 7662)
     /sso/logout                         End-session (RP-initiated logout)
+    /sso/consents                       Review and withdraw remembered consents
 
 All standard Mojolicious server commands (C<daemon>, C<prefork>, etc.)
 are supported after any C<--pt-config> argument.
@@ -58,6 +87,12 @@ Path to the nisabarc config file. Overridden by C<--pt-config>.
 
 Session secret. Set this to a long random string in production.
 
+=head2 NISABA_COOKIE_SECURE
+
+Set to C<0> to drop the C<Secure> flag from the session cookie for
+plain-HTTP development. Never do this in production. The C<cookieSecure>
+config key takes precedence.
+
 =head1 CONFIG KEYS (nisabarc)
 
 In addition to the standard App::Nisaba LDAP settings, the following
@@ -70,9 +105,21 @@ for the SSO provider to start.
 
 =head2 ssoIssuer
 
-The issuer identifier for this OpenID Provider. This should be the
-base URL of the SSO provider (e.g. C<https://sso.example.com>).
-Defaults to the request URL origin if not set.
+The issuer identifier for this OpenID Provider: the public base URL of the
+SSO provider (e.g. C<https://sso.example.com>). B<Required in production:
+the provider refuses to start without it.>
+
+When unset the issuer is derived from each request's Host header. That
+hands whoever controls that header the choice of what this provider claims
+to be — the issuer goes into every ID token it signs and into the
+discovery document — and behind a reverse proxy it produces an issuer
+relying parties reject outright (C<iss> mismatch). Development mode keeps
+the derivation, so an ad-hoc instance still runs without configuration.
+
+The value must not contain a path component or a trailing slash — the
+provider's routes are mounted at the server root, so an issuer like
+C<https://example.com/sso> would advertise endpoints that do not exist.
+The provider logs a warning at startup for each of these.
 
 =head2 ssoCodeLifetime
 
@@ -80,16 +127,102 @@ Lifetime in seconds of an authorization code. Defaults to C<600>.
 
 =head2 ssoTokenLifetime
 
-Lifetime in seconds of an access token and ID token. Defaults to C<3600>.
+Lifetime in seconds of an access token. Defaults to C<3600>.
+
+=head2 ssoIdTokenLifetime
+
+Lifetime in seconds of an ID token. Defaults to C<ssoTokenLifetime>.
+
+=head2 ssoRefreshTokenLifetime
+
+Lifetime in seconds of a refresh token. Defaults to C<2592000> (30 days).
+Refresh tokens are only issued to clients whose registration includes the
+C<refresh_token> grant type (see L</CLIENT REGISTRATION>) and are rotated
+on every use.
+
+=head2 ssoConsentLifetime
+
+How long a remembered ("remember this decision") consent lasts, in
+seconds. Defaults to C<0>: remembered consents do not expire.
+
+=head2 ssoRequirePkce
+
+Require PKCE for public clients (those that cannot authenticate at the
+token endpoint). Defaults to C<1>. Disabling this is strongly discouraged;
+it exists only for legacy public clients.
+
+C<S256> is the only challenge method accepted, from any client, whatever
+this is set to. C<plain> sends the challenge and the verifier as the same
+value, so anyone who can intercept the authorization request already holds
+what is needed to redeem the code — it defends against nothing, and
+discovery advertises S256 alone.
+
+=head2 ssoSubjectAttribute
+
+The LDAP attribute published as the C<sub> claim. Defaults to
+C<entryUUID>.
+
+OIDC Core requires a subject that is never reassigned: relying parties key
+their local accounts on it, so if a deleted username can later be handed to
+somebody else, the new holder silently inherits every account the old one
+had, at every relying party. Usernames get recycled; C<entryUUID> does not.
+
+Set this to C<uid> to publish usernames instead — friendlier to read and to
+migrate to, at the cost of that hazard. A user with no value for the
+configured attribute gets no token at all rather than one carrying a
+recyclable identifier, so a misconfiguration here fails loudly.
+
+The username remains available to relying parties as the
+C<preferred_username> claim, and internally nothing else changes: sessions,
+consent records and grants are still keyed by username.
+
+=head2 Rate limiting
+
+The token, revocation, and introspection endpoints share a brute-force
+guard keyed by (client_id, IP) with a per-IP backstop; failed client
+authentications and unknown codes/tokens count toward it, and a blocked
+caller receives HTTP 429 with a C<Retry-After> header. The login, TOTP,
+and passkey endpoints are guarded separately (same mechanism, their own
+keys).
+
+=head3 rateLimit
+
+Master switch, defaults to C<1>. Set to C<0> to disable all rate limiting
+(the C<NISABA_RATELIMIT> environment variable is an alternative).
+
+=head3 rateLimitPath
+
+Path of the shared rate-limiter SQLite database. When rate limiting is
+enabled but the store cannot be opened, guarded endpoints fail closed
+with HTTP 503.
+
+=head3 rateLimitTokenMax / rateLimitTokenWindow / rateLimitTokenLockout
+
+Per-(client, IP) failure limit for the token endpoints: at most C<Max>
+failures (default 10) within C<Window> seconds (default 900) before a
+C<Lockout>-second block (default 900). A successful client authentication
+resets this counter.
+
+=head3 rateLimitTokenIpMax / rateLimitTokenIpWindow / rateLimitTokenIpLockout
+
+The per-IP backstop (defaults: 100 failures / 900 s window / 1800 s
+lockout). Not reset on success, so one valid credential cannot launder an
+IP that is spraying failures.
+
+=head2 cookieSecure
+
+Mark the session cookie C<Secure> (HTTPS-only). Defaults to C<1>; set to
+C<0> only for plain-HTTP development.
 
 =head2 Grant store
 
-Authorization codes and access tokens are redeemed by relying-party back
-ends over server-to-server requests that carry no browser session cookie.
-They are therefore held in a shared, server-side store
-(L<App::Nisaba::WebSSO::Storage>) rather than in the user session, so that
-they work across prefork worker processes and survive restarts. Codes and
-tokens are stored hashed (SHA-256), never in the clear.
+Authorization codes, access tokens, and refresh tokens are redeemed by
+relying-party back ends over server-to-server requests that carry no
+browser session cookie. They are therefore held in a shared, server-side
+store (L<App::Nisaba::WebSSO::Storage>) rather than in the user session,
+so that they work across prefork worker processes and survive restarts.
+Remembered consents live in the same store. Codes and tokens are stored
+hashed (SHA-256), never in the clear.
 
 =head3 ssoStorageBackend
 
@@ -112,16 +245,197 @@ to C<300>. Set to C<0> to disable.
 =head1 ENDPOINTS
 
     /.well-known/openid-configuration   OIDC Discovery document
-    /jwks                               JSON Web Key Set (public keys)
+    /jwks                               JSON Web Key Set (provider public keys)
     /authorize                          Authorization endpoint
-    /token                              Token endpoint
+    /token                              Token endpoint (code + refresh grants)
     /userinfo                           UserInfo endpoint
+    /revoke                             Token revocation, RFC 7009 (POST)
+    /introspect                         Token introspection, RFC 7662 (POST)
     /sso/login                          Login form (GET) and submission (POST)
     /sso/totp                           TOTP challenge (GET/POST)
     /sso/consent                        Consent screen (GET/POST)
     /sso/logout                         End-session / RP-initiated logout (GET/POST)
     /sso/passkeys/login/start           Passkey authentication start (GET)
     /sso/passkeys/login/finish          Passkey authentication finish (POST)
+
+Revocation always answers 200 but only removes tokens issued to the
+authenticated client. Introspection is refused for public clients (it
+would otherwise be a token-validity oracle), and answers
+C<{"active": false}> for unknown, expired, or other clients' tokens.
+
+=head1 CLIENT REGISTRATION
+
+OIDC clients are registered through the admin UI (L<App::Nisaba::Web>) and
+stored as C<oidcRelyingParty> entries under C<oidcbase>. Several
+registration fields are not just metadata — the provider enforces them:
+
+=head2 Redirect URIs
+
+An authorization request's C<redirect_uri> must exactly match one of the
+registered redirect URIs; there is no prefix or wildcard matching.
+
+What may be registered depends on the client's application type. A C<web>
+client's redirect URIs must use C<https> and may not be localhost (OIDC
+Registration 2); a C<native> client may register a loopback C<http> URI or a
+private-use scheme such as C<com.example.app:/callback>. Neither may carry a
+fragment (OIDC Core 3.1.2.1), and schemes that cannot receive an
+authorization code at all — C<javascript:>, C<data:> and friends — are
+refused outright. The same rules apply to post-logout redirect URIs.
+
+The informational URIs (client, logo, policy, terms) are constrained to
+C<http>/C<https> for the same reason: they are rendered as links and images
+on the consent screen, in the provider's own origin.
+
+=head2 Response types
+
+Registered C<oidcResponseType> values are an allow-list. Only C<code> is
+implemented, so a client registered without it cannot use the authorization
+endpoint.
+
+=head2 Scopes are an allow-list
+
+A client may only request scopes its registration grants. C<openid>
+itself is always permitted, but a request for any other unregistered
+scope is rejected with C<invalid_scope>. A client with no registered
+scopes can only authenticate (C<openid>) and receives no
+profile/email/phone/address claims. B<Register every scope the relying
+party will request> — e.g. a relying party configured to ask for
+C<openid profile email> needs C<profile> and C<email> in its
+registration.
+
+=head2 Token endpoint auth method
+
+The registered method is enforced, including its transport: a
+C<client_secret_basic> client must send its credentials in the
+C<Authorization> header, a C<client_secret_post> client in the request
+body, and C<none> marks a public client (no secret is demanded, and PKCE
+is required at the authorization endpoint instead). Only these three
+methods are implemented; a client registered for anything else (e.g.
+C<private_key_jwt>) is refused at the token endpoint.
+
+=head2 Client secrets
+
+C<oidcClientSecret> holds a salted SHA-256 digest, written as
+C<{SSHA256}...> in the manner of OpenLDAP's C<userPassword>. The cleartext
+is shown once, when the secret is generated, and after that exists only in
+the relying party's configuration — nothing in the provider ever needs it
+back. That is only true because ID tokens are signed with the provider's
+own key: C<HS256> used the secret as an HMAC key and would have made this
+impossible.
+
+A secret stored before this — plain text in the directory — still
+authenticates, so an existing installation keeps working. The client page
+marks such entries and offers to convert one in place, which keeps the
+secret the relying party already has and needs no reconfiguration at its
+end. Regenerating a secret produces a hashed one either way.
+
+=head2 Grant types
+
+Registered grant types are enforced at both endpoints: a client registered
+without C<authorization_code> cannot use the code flow at all. A registration
+with no grant types listed is treated as the default, C<authorization_code>.
+
+Adding C<refresh_token> to the registered grant types is the opt-in for
+refresh tokens: such clients receive a C<refresh_token> in the token
+response and may use C<grant_type=refresh_token>. Refresh tokens are
+rotated on every use — the relying party must store the replacement
+returned by each exchange; the presented token is retired atomically, so
+a replayed (or stolen and already-used) token fails.
+
+Rotation is also how theft is detected. If a refresh token is presented
+twice, two parties hold it, and refusing only the second request would
+leave whichever of them rotated first with a working chain. The provider
+therefore revokes the entire grant on a replay (RFC 9700 section 4.14.2):
+the current refresh token, and every access token issued from the same
+authorization. An authorization code presented twice is treated the same
+way (RFC 6749 section 4.1.2).
+
+Operationally this means a relying party that loses a token response in
+transit and retries with the old refresh token will have its grant torn
+down and must send the user through authorization again. That is the
+intended trade: the alternative is being unable to tell a lost response
+from a stolen token.
+
+=head2 Signing algorithm and keys
+
+ID tokens are signed with C<RS256>, and only C<RS256>. A client registered
+for anything else — C<HS256>, C<none> — gets no token at all rather than one
+signed some other way.
+
+C<HS256> was supported and was removed. It signed with the client secret,
+which made that secret a symmetric key: the relying party could mint ID
+tokens indistinguishable from the provider's for its own audience, so a token
+was no longer evidence of anything to a third party; the secret could not be
+stored hashed, because signing needs it back; and having two algorithms with
+two kinds of key is what made algorithm confusion reachable at all. Nothing
+was lost by removing it — the authorization code flow already requires every
+relying party to reach C</token>, so it can reach C</jwks> just as easily.
+
+There is one RS256 signing key for the whole provider, stored as the
+C<oidcProvider> entry under C<oidcbase> and published at C</jwks>. That
+is deliberate. Every relying party validates against the single key set
+named in the discovery document, so it will accept a token signed by any
+key published there — a key per client would isolate nothing, while
+multiplying the number of private keys able to forge a token for every
+other client. Restrict read access to C<oidcProviderJwks> to the
+provider's own bind DN.
+
+The key is generated with the first client registration. The "Rotate
+Key" action on the OIDC client list B<rotates> rather than replaces: the
+new key signs from then on, while up to two previous public keys stay
+published so ID tokens issued before the rotation keep verifying.
+
+=head2 Registration fields the provider does not act on
+
+The schema carries the full RFC 7591 vocabulary, but the admin UI only offers
+the fields the provider enforces. Subject types (C<pairwise>), sector
+identifiers, client JWKS URIs, JWE encryption of ID tokens or UserInfo
+responses, signed UserInfo responses, request-object algorithms and the
+C<*_jwt> token endpoint auth signing algorithm are all unimplemented, so no
+control writes one. An operator who could set C<id_token_encrypted_response_alg>
+would reasonably conclude their ID tokens were encrypted, and they would not
+be. Entries that already carry such a value keep it; nothing reads it.
+
+=head2 Default max age
+
+A registered C<oidcDefaultMaxAge> is enforced: users whose authentication
+is older than this many seconds are sent back through login before the
+request proceeds (a C<max_age> request parameter overrides it per
+request).
+
+The age is measured against the session as the request arrives. Once the
+user has authenticated for that request the constraint is met, however
+long they then spend on the consent screen — otherwise a short
+C<max_age> could never be satisfied, and C<max_age=0> (which OIDC Core
+defines as equivalent to C<prompt=login>) would loop between login and
+consent forever. Relying parties needing a stricter reading have
+C<auth_time>, which every ID token carries.
+
+=head2 Post-logout redirect URIs
+
+RP-initiated logout only redirects to a C<post_logout_redirect_uri> that
+is registered on the client; otherwise the provider ends the session but
+shows its own signed-out page.
+
+=head2 Consent
+
+Users are shown a consent screen the first time a client asks for a given
+scope set. Consent is remembered for the browser session, and — when the
+user ticks "remember this decision" — durably (see C<ssoConsentLifetime>),
+in which case returning users skip the consent screen entirely and
+C<prompt=none> silent requests succeed after any fresh login. A request
+with C<prompt=consent> always shows the screen.
+
+Both records are filed against the user as well as the client. An SSO
+session outlives the account that started it — signing in again at
+C</sso/login> replaces the session's user without ending the session — so
+a consent one user granted is never read on behalf of another.
+
+A remembered consent outlives the browser session and, with the default
+C<ssoConsentLifetime> of 0, never expires by itself. C</sso/consents>
+lists what the signed-in user has granted and lets them withdraw any of
+it; withdrawing drops both the durable record and the session's copy, so
+the client asks again on its next request.
 
 =head1 SCOPES AND CLAIMS
 
@@ -227,6 +541,14 @@ copy both. Set the redirect URI to
 C<https://your-app.example.com/redirect_uri> (or whatever
 C<OIDCRedirectURI> you configure below).
 
+=item *
+
+Register B<every scope> the module will request. The provider treats the
+client's registered scopes as an allow-list (see L</CLIENT REGISTRATION>),
+so with the C<OIDCScope "openid profile email"> used below, the client
+registration must include C<profile> and C<email> — otherwise the
+authorization request fails with C<invalid_scope>.
+
 =back
 
 =head2 Minimal Apache configuration
@@ -280,20 +602,46 @@ C<mod_proxy_http> to be loaded.
     # advertises the S256 method.
     OIDCPKCEMethod S256
 
-    # How long (seconds) before re-checking the user's session.
+    # Destroy the session after this many seconds of inactivity
+    # (default 300). The absolute session lifetime is controlled
+    # separately by OIDCSessionMaxDuration (default 8 hours).
     OIDCSessionInactivityTimeout 3600
 
-    # Pass OIDC claims as environment variables / request headers
-    # so the backend application can use them.
+    # Which claim to use as REMOTE_USER.
     OIDCRemoteUserClaim sub
     # or use "email" to set REMOTE_USER to the user's email:
     # OIDCRemoteUserClaim email
 
+=head2 Refresh tokens and session refresh
+
+If the client's registration includes the C<refresh_token> grant type,
+the provider returns a refresh token with each code exchange and
+mod_auth_openidc can use it to refresh the access token near expiry:
+
+    # Refresh the access token this many seconds before it expires.
+    OIDCRefreshAccessTokenBeforeExpiry 60
+
+The provider rotates refresh tokens on every use; mod_auth_openidc
+stores the replacement automatically.
+
+Silent re-authentication (C<prompt=none>) is also supported: it succeeds
+when the user still has an authenticated SSO session and has consented to
+this client/scope combination — durably, if they ticked "remember this
+decision" on the consent screen. Without a matching consent or session
+the provider returns the standard C<login_required> /
+C<consent_required> errors, and the relying party falls back to an
+interactive request.
+
+Note that repeated failed client authentications (or token guesses) at
+the token, revocation, and introspection endpoints are rate limited; a
+blocked client receives HTTP 429 with a C<Retry-After> header (see
+L</Rate limiting>).
+
 =head2 Passing claims to a backend
 
 When C<AuthType openid-connect> is active, mod_auth_openidc sets
-several environment variables and headers that a backend (CGI, FCGI,
-reverse proxy, etc.) can read:
+several variables that content handled by Apache itself (CGI, FCGI,
+etc.) can read from the environment:
 
     REMOTE_USER                — the claim configured by OIDCRemoteUserClaim
     OIDC_CLAIM_sub             — subject identifier
@@ -303,7 +651,7 @@ reverse proxy, etc.) can read:
     OIDC_CLAIM_family_name     — last name
     OIDC_CLAIM_preferred_username — username
 
-To forward these as HTTP headers to a proxied application:
+To forward the claims as HTTP headers to a reverse-proxied application:
 
     OIDCPassClaimsAs headers
 
@@ -315,7 +663,34 @@ To forward these as HTTP headers to a proxied application:
     </Location>
 
 The backend will receive headers like C<OIDC_CLAIM_email>,
-C<OIDC_CLAIM_name>, etc.
+C<OIDC_CLAIM_name>, etc. Note that C<REMOTE_USER> itself is an
+Apache-internal variable and is B<not> forwarded across a proxy; to
+give a proxied backend the authenticated user name as a header, set:
+
+    OIDCAuthNHeader X-Remote-User
+
+B<Security:> these headers are plain text and the backend trusts them
+blindly. mod_auth_openidc strips matching inbound headers on protected
+paths, so they cannot be forged I<through> Apache, but anything that can
+reach the backend port directly (another local user or service on the
+same host, another machine on the network) can send fabricated
+C<OIDC_CLAIM_*> / C<X-Remote-User> headers and impersonate any user.
+Binding the backend to C<127.0.0.1> is not sufficient on a multi-user
+host. Ensure the backend is reachable B<only> via Apache — use a unix
+domain socket, firewall rules, or authentication between Apache and the
+backend.
+
+Where the backend can verify a JWT, a stronger option is to pass the
+signed ID token instead of (or in addition to) bare claim headers:
+
+    OIDCPassIdTokenAs serialized
+
+The backend then receives the ID token JWT in the C<OIDC_id_token>
+header and can verify its RS256 signature against the provider's
+published JWKS (C<https://sso.example.com/jwks>), along with the
+C<iss>, C<aud>, and C<exp> claims. A fabricated header fails signature
+verification, so direct access to the backend port gains an attacker
+nothing.
 
 =head2 Restricting access by claim
 

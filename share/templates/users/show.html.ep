@@ -24,7 +24,7 @@
         <table class="table table-sm mb-0">
           <tbody>
             <tr>
-              <th class="ps-3" style="width:20%">Username</th>
+              <th class="ps-3 w-20">Username</th>
               <td><%= $entry->get_value('uid') %></td>
               <td></td>
             </tr>
@@ -38,6 +38,7 @@
                   % if (@cn_vals > 1) {
                   <form method="post" action="/users/<%= $username %>" class="d-inline ms-2 flex-shrink-0"
                         data-confirm="Remove CN value &#39;<%= $cn_val %>&#39;?">
+                    <%= csrf_field %>
                     <input type="hidden" name="action" value="cn_remove">
                     <input type="hidden" name="cn" value="<%= $cn_val %>">
                     <button class="btn btn-outline-danger btn-sm py-0" title="Remove">&#10005;</button>
@@ -137,9 +138,9 @@
             % ) {
             % my ($sattr, $slabel, $smodal) = @{$sf};
             <tr>
-              <th class="ps-3" style="width:20%"><%= $slabel %></th>
+              <th class="ps-3 w-20"><%= $slabel %></th>
               <td><%= $entry->get_value($sattr) // '' %></td>
-              <td class="text-end pe-3" style="width:1%">
+              <td class="text-end pe-3 w-min">
                 <button class="btn btn-sm btn-outline-secondary py-0"
                         data-bs-toggle="modal" data-bs-target="#<%= $smodal %>">&#9998;</button>
               </td>
@@ -165,11 +166,12 @@
                 % for my $val (sort @vals) {
                 <div class="d-flex justify-content-between align-items-center mb-1">
                   <span class="text-break"><%= $val %></span>
-                  <form method="post" action="/users/<%= $username %>" class="d-inline ms-2 flex-shrink-0">
+                  <form method="post" action="/users/<%= $username %>" class="d-inline ms-2 flex-shrink-0"
+                        data-confirm="Remove this value?">
+                    <%= csrf_field %>
                     <input type="hidden" name="action" value="<%= $attr %>_remove">
                     <input type="hidden" name="<%= $attr %>" value="<%= $val %>">
-                    <button class="btn btn-outline-danger btn-sm py-0" title="Remove"
-                            onclick="return confirm('Remove this value?')">&#10005;</button>
+                    <button class="btn btn-outline-danger btn-sm py-0" title="Remove">&#10005;</button>
                   </form>
                 </div>
                 % }
@@ -200,6 +202,7 @@
         </p>
         <form method="post" action="/users/<%= $username %>/inetorgperson"
               data-confirm="Convert <%= $username %> to inetOrgPerson?">
+          <%= csrf_field %>
           <button class="btn btn-outline-primary">Convert to inetOrgPerson</button>
         </form>
       </div>
@@ -223,9 +226,10 @@
           % my $key_display = length($key) > 60 ? substr($key, 0, 60) . '…' : $key;
           <li class="list-group-item px-3 py-2">
             <div class="d-flex justify-content-between align-items-start gap-2">
-              <code class="text-break small" style="word-break:break-all"><%= $key %></code>
+              <code class="text-break small"><%= $key %></code>
               <form method="post" action="/users/<%= $username %>" class="flex-shrink-0"
                     data-confirm="Remove this SSH public key?">
+                <%= csrf_field %>
                 <input type="hidden" name="action" value="sshkey_remove">
                 <input type="hidden" name="key" value="<%= $key %>">
                 <button class="btn btn-outline-danger btn-sm py-0" title="Remove">&#10005;</button>
@@ -250,6 +254,7 @@
         </p>
         <form method="post" action="/users/<%= $username %>/lpk"
               data-confirm="Add ldapPublicKey objectClass to <%= $username %>?">
+          <%= csrf_field %>
           <button class="btn btn-outline-primary">Enable SSH Key Storage</button>
         </form>
       </div>
@@ -273,12 +278,13 @@
         <table class="table table-sm mb-0">
           <tbody>
             <tr>
-              <th class="ps-3" style="width:30%">Status</th>
+              <th class="ps-3 w-30">Status</th>
               <td>
                 <form method="post" action="/users/<%= $username %>"
                       class="d-flex gap-2 align-items-center">
+                  <%= csrf_field %>
                   <input type="hidden" name="action" value="totp_status">
-                  <select name="status" class="form-select form-select-sm" style="width:auto">
+                  <select name="status" class="form-select form-select-sm w-auto">
                     % for my $s (qw(none pending active disabled bypassed)) {
                     <option value="<%= $s %>"
                       <%= (($totp_info->{totpStatus}//'') eq $s) ? 'selected' : '' %>><%= $s %></option>
@@ -293,8 +299,9 @@
               <td>
                 <form method="post" action="/users/<%= $username %>"
                       class="d-flex gap-2 align-items-center">
+                  <%= csrf_field %>
                   <input type="hidden" name="action" value="totp_algorithm">
-                  <select name="algorithm" class="form-select form-select-sm" style="width:auto">
+                  <select name="algorithm" class="form-select form-select-sm w-auto">
                     % for my $a (qw(SHA1 SHA256 SHA512)) {
                     <option value="<%= $a %>"
                       <%= (($totp_info->{totpAlgorithm}//'SHA1') eq $a) ? 'selected' : '' %>><%= $a %></option>
@@ -309,9 +316,9 @@
               <td>
                 <form method="post" action="/users/<%= $username %>"
                       class="d-flex gap-2 align-items-center">
+                  <%= csrf_field %>
                   <input type="hidden" name="action" value="totp_period">
-                  <input type="number" name="period" class="form-control form-control-sm"
-                         style="width:6rem" min="1" required
+                  <input type="number" name="period" class="form-control form-control-sm w-6rem" min="1" required
                          value="<%= $totp_info->{totpPeriod} // 30 %>">
                   <button type="submit" class="btn btn-sm btn-outline-primary py-0">Set</button>
                 </form>
@@ -322,8 +329,9 @@
               <td>
                 <form method="post" action="/users/<%= $username %>"
                       class="d-flex gap-2 align-items-center">
+                  <%= csrf_field %>
                   <input type="hidden" name="action" value="totp_digits">
-                  <select name="digits" class="form-select form-select-sm" style="width:auto">
+                  <select name="digits" class="form-select form-select-sm w-auto">
                     % for my $d (6, 8) {
                     <option value="<%= $d %>"
                       <%= (($totp_info->{totpDigits}//6) == $d) ? 'selected' : '' %>><%= $d %></option>
@@ -341,6 +349,7 @@
                   <span class="badge bg-success">Set</span>
                   <form method="post" action="/users/<%= $username %>"
                         data-confirm="Remove TOTP secret for <%= $username %>? This will reset their status to none.">
+                    <%= csrf_field %>
                     <input type="hidden" name="action" value="totp_secret_remove">
                     <button type="submit" class="btn btn-outline-danger btn-sm py-0">Remove</button>
                   </form>
@@ -380,6 +389,7 @@
         </p>
         <form method="post" action="/users/<%= $username %>/totp"
               data-confirm="Enable TOTP for <%= $username %>?">
+          <%= csrf_field %>
           <button class="btn btn-outline-primary">Enable TOTP</button>
         </form>
       </div>
@@ -408,7 +418,7 @@
             <div class="d-flex justify-content-between align-items-start gap-2">
               <div class="flex-grow-1">
                 <div class="small fw-semibold"><%= $cred->{nickname} || 'Unnamed passkey' %></div>
-                <div class="text-muted" style="font-size:.75rem">
+                <div class="text-muted fs-75">
                   % my $tr = join(', ', @{$cred->{transports} // []});
                   <%= $tr || 'unknown transport' %> &middot;
                   registered <%= $cred->{createdDate} || 'unknown' %>
@@ -416,7 +426,7 @@
                   &middot; last used <%= $cred->{lastUsedDate} %>
                   % }
                 </div>
-                <div class="text-muted" style="font-size:.72rem">
+                <div class="text-muted fs-72">
                   ID: <code class="text-break"><%= substr($cred->{credentialId}, 0, 32) %>…</code>
                 </div>
               </div>
@@ -424,6 +434,7 @@
                     action="/users/<%= $username %>/passkeys/<%= $cred->{credentialId} %>/remove"
                     class="flex-shrink-0"
                     data-confirm="Remove this passkey from <%= $username %>?">
+                <%= csrf_field %>
                 <button class="btn btn-outline-danger btn-sm py-0" title="Remove">&#10005;</button>
               </form>
             </div>
@@ -443,6 +454,7 @@
         </p>
         <form method="post" action="/users/<%= $username %>/passkeys/enable"
               data-confirm="Enable passkey storage for <%= $username %>?">
+          <%= csrf_field %>
           <button class="btn btn-outline-primary">Enable Passkey Storage</button>
         </form>
       </div>
@@ -475,6 +487,7 @@
                 <form method="post" action="/users/<%= $username %>/groups/<%= $gname %>/remove"
                       data-confirm="Remove <%= $username %> from group <%= $gname %>?"
                       class="d-inline">
+                  <%= csrf_field %>
                   <button class="btn btn-outline-danger btn-sm py-0" title="Remove from group">&#10005;</button>
                 </form>
               </td>
@@ -498,6 +511,7 @@
   <div class="card-body">
     <form method="post" action="/users/<%= $username %>/delete"
           data-confirm="Permanently delete user <%= $username %>?">
+      <%= csrf_field %>
       <div class="form-check mb-2">
         <input class="form-check-input" type="checkbox" name="removeHome" value="1" id="removeHome">
         <label class="form-check-label" for="removeHome">Remove home directory</label>
@@ -517,6 +531,7 @@
 <div class="modal fade" id="modal-cn-add" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="cn_add">
       <div class="modal-header">
         <h5 class="modal-title">Add CN Value</h5>
@@ -539,6 +554,7 @@
 <div class="modal fade" id="modal-password-remove" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>/password/remove">
+      <%= csrf_field %>
       <div class="modal-header">
         <h5 class="modal-title">Remove Password</h5>
         <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
@@ -566,6 +582,7 @@
 <div class="modal fade" id="modal-password" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>/password">
+      <%= csrf_field %>
       <div class="modal-header">
         <h5 class="modal-title">Set Password</h5>
         <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
@@ -593,40 +610,13 @@
         <button type="submit" class="btn btn-warning">Set Password</button>
       </div>
     </form>
-    <script>
-    (function () {
-      var form    = document.querySelector('#modal-password form');
-      var pwNew   = document.getElementById('pw-new');
-      var pwConf  = document.getElementById('pw-confirm');
-
-      function validate() {
-        if (pwNew.value !== pwConf.value) {
-          pwConf.setCustomValidity('Passwords do not match.');
-          pwConf.classList.add('is-invalid');
-        } else {
-          pwConf.setCustomValidity('');
-          pwConf.classList.remove('is-invalid');
-        }
-      }
-
-      pwNew.addEventListener('input', validate);
-      pwConf.addEventListener('input', validate);
-
-      /* Clear fields and validation state each time the modal opens */
-      document.getElementById('modal-password').addEventListener('show.bs.modal', function () {
-        pwNew.value  = '';
-        pwConf.value = '';
-        pwConf.setCustomValidity('');
-        pwConf.classList.remove('is-invalid');
-      });
-    }());
-    </script>
   </div></div>
 </div>
 
 <div class="modal fade" id="modal-gecos" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="gecos">
       <div class="modal-header">
         <h5 class="modal-title">Edit GECOS</h5>
@@ -648,6 +638,7 @@
 <div class="modal fade" id="modal-shell" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="shell">
       <div class="modal-header">
         <h5 class="modal-title">Edit Shell</h5>
@@ -674,6 +665,7 @@
 <div class="modal fade" id="modal-uid" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="uid">
       <div class="modal-header">
         <h5 class="modal-title">Edit UID</h5>
@@ -695,6 +687,7 @@
 <div class="modal fade" id="modal-gid" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="gid">
       <div class="modal-header">
         <h5 class="modal-title">Edit GID</h5>
@@ -716,6 +709,7 @@
 <div class="modal fade" id="modal-home" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="home">
       <div class="modal-header">
         <h5 class="modal-title">Edit Home Directory</h5>
@@ -739,6 +733,7 @@
 <div class="modal fade" id="modal-sn" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="sn">
       <div class="modal-header">
         <h5 class="modal-title">Edit Surname</h5>
@@ -760,6 +755,7 @@
 <div class="modal fade" id="modal-givenName" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="givenName">
       <div class="modal-header">
         <h5 class="modal-title">Edit Given Name</h5>
@@ -781,6 +777,7 @@
 <div class="modal fade" id="modal-displayName" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="displayName">
       <div class="modal-header">
         <h5 class="modal-title">Edit Display Name</h5>
@@ -802,6 +799,7 @@
 <div class="modal fade" id="modal-homePostalAddress" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="homePostalAddress">
       <div class="modal-header">
         <h5 class="modal-title">Edit Home Address</h5>
@@ -824,6 +822,7 @@
 <div class="modal fade" id="modal-title" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="title">
       <div class="modal-header">
         <h5 class="modal-title">Edit Title</h5>
@@ -845,6 +844,7 @@
 <div class="modal fade" id="modal-roomNumber" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="roomNumber">
       <div class="modal-header">
         <h5 class="modal-title">Edit Room Number</h5>
@@ -866,6 +866,7 @@
 <div class="modal fade" id="modal-employeeNumber" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="employeeNumber">
       <div class="modal-header">
         <h5 class="modal-title">Edit Employee Number</h5>
@@ -887,6 +888,7 @@
 <div class="modal fade" id="modal-employeeType" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="employeeType">
       <div class="modal-header">
         <h5 class="modal-title">Edit Employee Type</h5>
@@ -912,6 +914,7 @@
 <div class="modal fade" id="modal-sshkey-add" tabindex="-1">
   <div class="modal-dialog modal-lg"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="sshkey_add">
       <div class="modal-header">
         <h5 class="modal-title">Add SSH Public Key</h5>
@@ -937,6 +940,7 @@
 <div class="modal fade" id="modal-mail-add" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="mail_add">
       <div class="modal-header">
         <h5 class="modal-title">Add Email Address</h5>
@@ -957,6 +961,7 @@
 <div class="modal fade" id="modal-tel-add" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="telephoneNumber_add">
       <div class="modal-header">
         <h5 class="modal-title">Add Telephone Number</h5>
@@ -978,6 +983,7 @@
 <div class="modal fade" id="modal-mobile-add" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="mobile_add">
       <div class="modal-header">
         <h5 class="modal-title">Add Mobile Number</h5>
@@ -999,6 +1005,7 @@
 <div class="modal fade" id="modal-lang-add" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="preferredLanguage_add">
       <div class="modal-header">
         <h5 class="modal-title">Add Preferred Language</h5>
@@ -1020,6 +1027,7 @@
 <div class="modal fade" id="modal-uri-add" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="labeledURI_add">
       <div class="modal-header">
         <h5 class="modal-title">Add URI</h5>
@@ -1042,6 +1050,7 @@
 <div class="modal fade" id="modal-desc-add" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="description_add">
       <div class="modal-header">
         <h5 class="modal-title">Add Description</h5>
@@ -1062,6 +1071,7 @@
 <div class="modal fade" id="modal-addr-add" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="postalAddress_add">
       <div class="modal-header">
         <h5 class="modal-title">Add Postal Address</h5>
@@ -1088,6 +1098,7 @@
 <div class="modal fade" id="modal-totp-scratch-add" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="totp_scratch_add">
       <div class="modal-header">
         <h5 class="modal-title">Add Scratch Code</h5>
@@ -1115,6 +1126,7 @@
 <div class="modal fade" id="modal-group-add" tabindex="-1">
   <div class="modal-dialog modal-lg"><div class="modal-content">
     <form method="post" action="/users/<%= $username %>/groups">
+      <%= csrf_field %>
       <div class="modal-header">
         <h5 class="modal-title">Add to Groups</h5>
         <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
@@ -1123,7 +1135,7 @@
         <table class="table table-sm table-hover mb-0" id="group-add-table">
           <thead>
             <tr>
-              <th style="width:1%" class="ps-3">
+              <th class="ps-3 w-min">
                 <input type="checkbox" id="group-add-all" title="Select all">
               </th>
               <th>Group</th>
@@ -1133,10 +1145,9 @@
           <tbody>
             % for my $g (@{$nonmember_groups}) {
             % my $gname = $g->get_value('cn');
-            <tr style="cursor:pointer" onclick="var cb=this.querySelector('input[type=checkbox]');cb.checked=!cb.checked">
+            <tr class="cursor-pointer">
               <td class="ps-3">
-                <input type="checkbox" name="group" value="<%= $gname %>"
-                       onclick="event.stopPropagation()">
+                <input type="checkbox" name="group" value="<%= $gname %>">
               </td>
               <td><%= $gname %></td>
               <td class="text-muted"><small><%= $g->get_value('gidNumber') %></small></td>
@@ -1152,13 +1163,6 @@
     </form>
   </div></div>
 </div>
-<script>
-document.getElementById('group-add-all').addEventListener('change', function() {
-  document.querySelectorAll('#group-add-table input[name=group]').forEach(function(cb) {
-    cb.checked = document.getElementById('group-add-all').checked;
-  });
-});
-</script>
 % }
 
 <!-- ===== LDAP entry viewer ===== -->
@@ -1170,7 +1174,7 @@ document.getElementById('group-add-all').addEventListener('change', function() {
       <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
     </div>
     <div class="modal-body">
-<pre class="mb-0" style="font-size:0.78rem">dn: <%= $entry->dn %>
+<pre class="mb-0 fs-78">dn: <%= $entry->dn %>
 % for my $attr ($entry->attributes) {
 % for my $val ($entry->get_value($attr)) {
 % if ($sensitive{lc($attr)}) {
@@ -1187,3 +1191,5 @@ document.getElementById('group-add-all').addEventListener('change', function() {
     </div>
   </div></div>
 </div>
+
+<script src="/js/show-pages.js"></script>

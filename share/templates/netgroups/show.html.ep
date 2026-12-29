@@ -22,7 +22,7 @@
         <table class="table table-sm mb-0">
           <tbody>
             <tr>
-              <th class="ps-3" style="width:35%">Name</th>
+              <th class="ps-3 w-35">Name</th>
               <td colspan="2"><%= $entry->get_value('cn') %></td>
             </tr>
             <tr>
@@ -60,6 +60,7 @@
             <code><%= $triple %></code>
             <form method="post" action="/netgroups/<%= $groupname %>"
                   data-confirm="Remove triple <%= $triple %> from <%= $groupname %>?">
+              <%= csrf_field %>
               <input type="hidden" name="action" value="triple_remove">
               <input type="hidden" name="triple" value="<%= $triple %>">
               <button class="btn btn-outline-danger btn-sm">&#10005;</button>
@@ -93,6 +94,7 @@
             <a href="/netgroups/<%= $member %>"><%= $member %></a>
             <form method="post" action="/netgroups/<%= $groupname %>"
                   data-confirm="Remove member <%= $member %> from <%= $groupname %>?">
+              <%= csrf_field %>
               <input type="hidden" name="action" value="member_remove">
               <input type="hidden" name="member" value="<%= $member %>">
               <button class="btn btn-outline-danger btn-sm">&#10005;</button>
@@ -110,11 +112,12 @@
 </div>
 
 <!-- Danger zone -->
-<div class="card border-danger mt-4" style="max-width:400px">
+<div class="card border-danger mt-4 mw-400px">
   <div class="card-header text-danger"><strong>Danger Zone</strong></div>
   <div class="card-body">
     <form method="post" action="/netgroups/<%= $groupname %>/delete"
           data-confirm="Permanently delete netgroup <%= $groupname %>?">
+      <%= csrf_field %>
       <button class="btn btn-danger">Delete Netgroup</button>
     </form>
   </div>
@@ -129,7 +132,7 @@
       <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
     </div>
     <div class="modal-body">
-<pre class="mb-0" style="font-size:0.78rem">dn: <%= $entry->dn %>
+<pre class="mb-0 fs-78">dn: <%= $entry->dn %>
 % for my $attr ($entry->attributes) {
 % for my $val ($entry->get_value($attr)) {
 % if ($sensitive{lc($attr)}) {
@@ -151,6 +154,7 @@
 <div class="modal fade" id="modal-desc" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/netgroups/<%= $groupname %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="description">
       <div class="modal-header">
         <h5 class="modal-title">Edit Description</h5>
@@ -174,6 +178,7 @@
 <div class="modal fade" id="modal-triple-add" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/netgroups/<%= $groupname %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="triple_add">
       <div class="modal-header">
         <h5 class="modal-title">Add Triple</h5>
@@ -198,6 +203,7 @@
 <div class="modal fade" id="modal-member-add" tabindex="-1">
   <div class="modal-dialog"><div class="modal-content">
     <form method="post" action="/netgroups/<%= $groupname %>">
+      <%= csrf_field %>
       <input type="hidden" name="action" value="member_add">
       <div class="modal-header">
         <h5 class="modal-title">Add Member Netgroup</h5>

@@ -1,7 +1,9 @@
 package App::Nisaba::WebSelfService::Controller::SelfService;
 
 use Mojo::Base 'Mojolicious::Controller', -signatures;
-use Mojo::Util qw(hmac_sha1_sum b64_encode b64_decode url_escape);
+use experimental 'signatures';    # redundant at runtime; here so perlcritic recognises signatures
+use Mojo::Util           qw(hmac_sha1_sum b64_encode b64_decode url_escape);
+use App::Nisaba::WebUtil qw(secure_compare random_b64url b64url_encode);
 
 =head1 NAME
 
@@ -32,27 +34,28 @@ sub login_form ($self) {
 	$self->render( template => 'selfservice/login' );
 }
 
+# Where the shared login flows (App::Nisaba::WebUtil) keep this app's session
+# state and where each step navigates next.
+sub _login_flow_callbacks ($self) {
+	return (
+		set_totp_pending => sub ( $c, $user ) { $c->session( totp_pending_user => $user ) },
+		set_logged_in    => sub ( $c, $user ) {
+			delete $c->session->{totp_pending_user};
+			$c->session( user => $user );
+		},
+		goto_totp_challenge => sub ($c) { $c->redirect_to('totp_challenge') },
+		goto_logged_in      => sub ($c) { $c->redirect_to('dashboard') },
+	);
+} ## end sub _login_flow_callbacks
+
 sub login ($self) {
-	my $user = $self->param('user') // '';
-	my $pass = $self->param('pass') // '';
-
-	my $err = $self->pt_call( sub { $self->pt->userVerifyPassword( { user => $user, password => $pass } ) } );
-	if ($err) {
-		$self->flash( error => 'Invalid username or password.' );
-		return $self->redirect_to('login');
-	}
-
-	# Check whether TOTP is active for this user
-	my $info;
-	$self->pt_call( sub { $info = $self->pt->userSelfInfo( { user => $user } ) } );
-	if ( $info && ( $info->{totpStatus} // '' ) eq 'active' ) {
-		$self->session( totp_pending_user => $user );
-		return $self->redirect_to('totp_challenge');
-	}
-
-	$self->session( user => $user );
-	$self->redirect_to('dashboard');
-} ## end sub login
+	App::Nisaba::WebUtil::handle_password_login(
+		$self,
+		$self->_login_flow_callbacks,
+		render_block   => { template => 'selfservice/login' },
+		redirect_login => sub ($c) { $c->redirect_to('login') },
+	);
+}
 
 sub logout ($self) {
 	$self->session( expires => 1 );
@@ -60,122 +63,16 @@ sub logout ($self) {
 }
 
 sub passkey_login_start ($self) {
-	# Generate a 32-byte random challenge
-	my $challenge_bytes = '';
-	open my $fh, '<:raw', '/dev/urandom' or do {
-		return $self->render( json => { error => 'Could not generate challenge' }, status => 500 );
-	};
-	read $fh, $challenge_bytes, 32;
-	close $fh;
-
-	my $challenge_b64 = b64_encode( $challenge_bytes, '' );
-	$challenge_b64 =~ tr|+/|-_|;
-	$challenge_b64 =~ s/=+$//;
-	$self->session( passkey_login_challenge => $challenge_b64 );
-
-	my $rp_id = $self->pt->{ini}->{''}->{passkeyRpId}             || $self->req->url->to_abs->host;
-	my $uv    = $self->pt->{ini}->{''}->{passkeyUserVerification} || 'preferred';
-
-	# Empty allowCredentials triggers discoverable-credential (resident key) mode
-	$self->render(
-		json => {
-			challenge        => $challenge_b64,
-			rpId             => $rp_id,
-			userVerification => $uv,
-			allowCredentials => [],
-			timeout          => 60000,
-		}
-	);
-} ## end sub passkey_login_start
+	App::Nisaba::WebUtil::handle_passkey_login_start( $self, challenge_session_key => 'passkey_login_challenge' );
+}
 
 sub passkey_login_finish ($self) {
-	my $challenge_b64 = $self->session('passkey_login_challenge');
-	unless ($challenge_b64) {
-		return $self->render( json => { error => 'No login in progress' }, status => 400 );
-	}
-	delete $self->session->{passkey_login_challenge};
-
-	my $body = $self->req->json;
-	unless ( $body && ref $body->{response} eq 'HASH' ) {
-		return $self->render( json => { error => 'Invalid request body' }, status => 400 );
-	}
-
-	my $credential_id = $body->{id} // '';
-	unless ($credential_id) {
-		return $self->render( json => { error => 'Missing credential ID' }, status => 400 );
-	}
-
-	# Look up which user owns this credential
-	my $found;
-	my $find_err = $self->pt_call(
-		sub { $found = $self->pt->userPasskeyFindByCredentialId( { credentialId => $credential_id } ) } );
-	if ( $find_err || !$found ) {
-		return $self->render( json => { error => 'Unknown passkey' }, status => 401 );
-	}
-
-	my $user = $found->{user};
-	my $cred = $found->{credential};
-
-	my $url    = $self->req->url->to_abs;
-	my $rp_id  = $self->pt->{ini}->{''}->{passkeyRpId}             || $url->host;
-	my $uv     = $self->pt->{ini}->{''}->{passkeyUserVerification} || 'preferred';
-	my $origin = $url->scheme . '://' . $url->host;
-	my $port   = $url->port;
-	$origin .= ":$port"
-		if $port
-		&& !( ( $url->scheme eq 'https' && $port == 443 ) || ( $url->scheme eq 'http' && $port == 80 ) );
-
-	my $wa = eval { require Authen::WebAuthn; Authen::WebAuthn->new( rp_id => $rp_id, origin => $origin ) };
-	unless ($wa) {
-		return $self->render(
-			json   => { error => 'WebAuthn not available on this server (Authen::WebAuthn not installed)' },
-			status => 501,
-		);
-	}
-
-	my $result = eval {
-		$wa->validate_assertion(
-			challenge_b64          => $challenge_b64,
-			credential_pubkey_b64  => $cred->{cosePublicKey},
-			stored_sign_count      => $cred->{signCount},
-			requested_uv           => $uv,
-			client_data_json_b64   => $body->{response}{clientDataJSON},
-			authenticator_data_b64 => $body->{response}{authenticatorData},
-			signature_b64          => $body->{response}{signature},
-			user_handle_b64        => $body->{response}{userHandle},
-			token_binding_id_b64   => undef,
-		);
-	};
-	if ($@) {
-		( my $msg = $@ ) =~ s/ at \S+ line \d+\.?\s*$//;
-		return $self->render( json => { error => "Verification failed: $msg" }, status => 401 );
-	}
-
-	# Update sign count and last-used timestamp (best-effort; don't abort login on failure)
-	$self->pt_call(
-		sub {
-			$self->pt->userPasskeyCredentialUpdate(
-				{
-					user         => $user,
-					credentialId => $credential_id,
-					signCount    => $result->{sign_count} // $cred->{signCount},
-					backupState  => ( $result->{bs} // 0 ) ? 'TRUE' : 'FALSE',
-				}
-			);
-		}
+	App::Nisaba::WebUtil::handle_passkey_login_finish(
+		$self,
+		$self->_login_flow_callbacks,
+		challenge_session_key => 'passkey_login_challenge'
 	);
-
-	# Check whether TOTP is also required
-	my $info;
-	$self->pt_call( sub { $info = $self->pt->userSelfInfo( { user => $user } ) } );
-	if ( $info && ( $info->{totpStatus} // '' ) eq 'active' ) {
-		$self->session( totp_pending_user => $user );
-		return $self->render( json => { ok => 1, totp_required => 1 } );
-	}
-
-	$self->session( user => $user );
-	$self->render( json => { ok => 1 } );
-} ## end sub passkey_login_finish
+}
 
 sub totp_challenge_form ($self) {
 	unless ( $self->session('totp_pending_user') ) {
@@ -190,18 +87,13 @@ sub totp_challenge ($self) {
 		return $self->redirect_to('login');
 	}
 
-	my $code = $self->param('code') // '';
-
-	my $ok;
-	my $err = $self->pt_call( sub { $ok = $self->pt->userTotpVerify( { user => $user, code => $code } ) } );
-	if ( $err || !$ok ) {
-		$self->flash( error => 'Invalid TOTP code. Please try again.' );
-		return $self->redirect_to('totp_challenge');
-	}
-
-	delete $self->session->{totp_pending_user};
-	$self->session( user => $user );
-	$self->redirect_to('dashboard');
+	App::Nisaba::WebUtil::handle_totp_challenge(
+		$self,
+		$self->_login_flow_callbacks,
+		pending_user            => $user,
+		render_block            => { template => 'selfservice/totp_challenge' },
+		redirect_totp_challenge => sub ($c) { $c->redirect_to('totp_challenge') },
+	);
 } ## end sub totp_challenge
 
 # --------------------------------------------------------------------------- #
@@ -430,29 +322,19 @@ sub passkey_register_start ($self) {
 	my $user = $self->session('user');
 
 	# 32-byte random challenge
-	my $challenge_bytes = '';
-	open my $fh, '<:raw', '/dev/urandom' or do {
-		return $self->render( json => { error => 'Could not generate challenge' }, status => 500 );
-	};
-	read $fh, $challenge_bytes, 32;
-	close $fh;
-
-	my $challenge_b64 = b64_encode( $challenge_bytes, '' );
-	$challenge_b64 =~ tr|+/|-_|;
-	$challenge_b64 =~ s/=+$//;
+	my $challenge_b64 = random_b64url(32);
 	$self->session( passkey_challenge => $challenge_b64 );
 
 	my $info;
 	$self->pt_call( sub { $info = $self->pt->userSelfInfo( { user => $user } ) } );
 	my $display = ( $info && $info->{displayName} ) ? $info->{displayName} : $user;
 
-	my $rp_id = $self->pt->{ini}->{''}->{passkeyRpId}             || $self->req->url->to_abs->host;
-	my $uv    = $self->pt->{ini}->{''}->{passkeyUserVerification} || 'preferred';
+	my $webauthn = App::Nisaba::WebUtil::webauthn_context($self);
+	my $rp_id    = $webauthn->{rp_id};
+	my $uv       = $webauthn->{uv};
 
 	# Encode username as base64url for the user handle
-	my $user_id = b64_encode( $user, '' );
-	$user_id =~ tr|+/|-_|;
-	$user_id =~ s/=+$//;
+	my $user_id = b64url_encode($user);
 
 	# Collect existing credential IDs so the browser can exclude them
 	my $passkey_info;
@@ -492,17 +374,9 @@ sub passkey_register_finish ($self) {
 		return $self->render( json => { error => 'Invalid request body' }, status => 400 );
 	}
 
-	my $url    = $self->req->url->to_abs;
-	my $rp_id  = $self->pt->{ini}->{''}->{passkeyRpId}             || $url->host;
-	my $uv     = $self->pt->{ini}->{''}->{passkeyUserVerification} || 'preferred';
-	my $origin = $url->scheme . '://' . $url->host;
-	my $port   = $url->port;
-	$origin .= ":$port"
-		if $port
-		&& !( ( $url->scheme eq 'https' && $port == 443 ) || ( $url->scheme eq 'http' && $port == 80 ) );
-
-	my $wa = eval { require Authen::WebAuthn; Authen::WebAuthn->new( rp_id => $rp_id, origin => $origin ) };
-	unless ($wa) {
+	my $webauthn = App::Nisaba::WebUtil::webauthn_context($self);
+	my $verifier = App::Nisaba::WebUtil::webauthn_verifier($webauthn);
+	unless ($verifier) {
 		return $self->render(
 			json =>
 				{ error => 'WebAuthn verification is not available on this server (Authen::WebAuthn not installed)' },
@@ -511,9 +385,9 @@ sub passkey_register_finish ($self) {
 	}
 
 	my $reg = eval {
-		$wa->validate_registration(
+		$verifier->validate_registration(
 			challenge_b64          => $challenge_b64,
-			requested_uv           => $uv,
+			requested_uv           => $webauthn->{uv},
 			client_data_json_b64   => $body->{response}{clientDataJSON},
 			attestation_object_b64 => $body->{response}{attestationObject},
 			token_binding_id_b64   => undef,
@@ -587,9 +461,13 @@ sub forgot_form ($self) {
 		$self->flash( error => 'Password reset by email is not configured on this server.' );
 		return $self->redirect_to('login');
 	}
-	$self->session( expires => 1 );
+	# Drop any logged-in identity and any half-completed login (a pending TOTP
+	# challenge or passkey challenge would otherwise remain completable), but
+	# keep the session itself so the CSRF token rendered into the form survives
+	# to the POST.
+	delete @{ $self->session }{qw(user totp_pending_user passkey_login_challenge passkey_challenge)};
 	$self->render( template => 'selfservice/forgot' );
-}
+} ## end sub forgot_form
 
 sub forgot ($self) {
 	unless ( $self->reset_available ) {
@@ -598,6 +476,9 @@ sub forgot ($self) {
 	}
 
 	my $user = $self->param('user') // '';
+
+	return
+		unless $self->rate_guard( 'forgot', user => $user, hit => 1, render => { template => 'selfservice/forgot' } );
 
 	# Always show the same message to prevent user enumeration
 	my $ok_msg = 'If that username exists and has an email address on file, a reset link has been sent.';
@@ -616,13 +497,18 @@ sub forgot ($self) {
 		return $self->redirect_to('forgot');
 	}
 
-	# Generate a signed reset token: base64(user \0 expiry \0 sig)
-	my $expiry  = time() + 3600;                              # 1 hour
+	# Generate a signed reset token: base64(user \0 expiry \0 sig). The signature
+	# is bound to a fingerprint of the user's current password, so as soon as the
+	# password changes — including when this token is used to reset it — every
+	# outstanding token for the user stops validating. That makes each token
+	# effectively single use.
+	my $expiry  = time() + 3600;                                       # 1 hour
 	my $secret  = $self->app->secrets->[0];
+	my $pwfp    = _password_fingerprint( $self, $user );
 	my $payload = $user . "\0" . $expiry;
-	my $sig     = hmac_sha1_sum( $payload, $secret );
+	my $sig     = hmac_sha1_sum( $payload . "\0" . $pwfp, $secret );
 	my $token   = b64_encode( $payload . "\0" . $sig, '' );
-	$token =~ tr|+/|,-|;                                      # URL-safe
+	$token =~ tr|+/|,-|;                                               # URL-safe
 
 	my $reset_url = $self->url_for('reset')->to_abs->to_string;
 	$reset_url =~ s|/reset/?$||;
@@ -657,21 +543,30 @@ sub reset_form ($self) {
 		$self->flash( error => 'This reset link is invalid or has expired.' );
 		return $self->redirect_to('forgot');
 	}
-	$self->session( expires => 1 );
+	# Drop any logged-in identity and any half-completed login (a pending TOTP
+	# challenge or passkey challenge would otherwise remain completable), but
+	# keep the session itself so the CSRF token rendered into the form survives
+	# to the POST.
+	delete @{ $self->session }{qw(user totp_pending_user passkey_login_challenge passkey_challenge)};
 	$self->render( template => 'selfservice/reset', token => $token );
 } ## end sub reset_form
 
 sub reset ($self) {
 	my $token = $self->param('token') // '';
+
+	return unless $self->rate_guard( 'reset', render => { template => 'selfservice/reset', token => $token } );
+
 	$self->session( expires => 1 );
 	my $new_pass = $self->param('new_pass') // '';
 	my $confirm  = $self->param('confirm')  // '';
 
 	my $user = _verify_reset_token( $self, $token );
 	if ( !defined($user) ) {
+		$self->rate_fail('reset');
 		$self->flash( error => 'This reset link is invalid or has expired.' );
 		return $self->redirect_to('forgot');
 	}
+	$self->rate_reset('reset');
 
 	if ( $new_pass eq '' ) {
 		$self->flash( error => 'Password must not be empty.' );
@@ -706,13 +601,27 @@ sub _verify_reset_token {
 
 	my ( $user, $expiry, $sig ) = split /\0/, $raw, 3;
 	return undef unless defined($user) && defined($expiry) && defined($sig);
+	return undef unless $expiry =~ /\A[0-9]+\z/;                               # a valid token's expiry is an integer timestamp
 	return undef if time() > $expiry;
 
 	my $secret   = $c->app->secrets->[0];
-	my $expected = hmac_sha1_sum( $user . "\0" . $expiry, $secret );
-	return undef unless $sig eq $expected;
+	my $pwfp     = _password_fingerprint( $c, $user );
+	my $expected = hmac_sha1_sum( $user . "\0" . $expiry . "\0" . $pwfp, $secret );
+	return undef unless secure_compare( $sig, $expected );
 
 	return $user;
 } ## end sub _verify_reset_token
+
+# A fingerprint of the user's current password, keyed by the app secret. Folded
+# into the reset-token signature so a password change invalidates every
+# outstanding reset token for the user. A user with no password yet yields a
+# stable value, so a token issued beforehand can still set the first password.
+sub _password_fingerprint {
+	my ( $c, $user ) = @_;
+	my $entry;
+	eval { $entry = $c->pt->getUserEntry( { user => $user } ) };
+	my @pw = $entry ? ( grep { defined } $entry->get_value('userPassword') ) : ();
+	return hmac_sha1_sum( join( "\x1f", @pw ), $c->app->secrets->[0] );
+}
 
 1;
