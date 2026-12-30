@@ -64,10 +64,33 @@ is( $entry->get_value('gecos'), 'Alice Wonderland', 'gecos round-trips through s
 
 ( $ret, $err ) = pt_try(
 	sub {
-		$pt->addNetgroup( { group => 'webservers', triples => ['(www1,,example.com)'] } );
+		$pt->addNetgroup( { group => 'webservers', triples => [ '(www1,,example.com)', '(www2,,example.com)' ] } );
 	}
 );
 is( $err, '', 'addNetgroup accepted by real slapd (nisNetgroup schema-valid)' );
+
+# The NIS schema has no equality matching rule for triples, which the in-memory server does
+# not care about, but slapd does.
+sub webserver_triples {
+	return [ sort $pt->getNetgroupEntry( { group => 'webservers' } )->get_value('nisNetgroupTriple') ];
+}
+( $ret, $err )
+	= pt_try( sub { $pt->netgroupTripleRemove( { group => 'webservers', triple => '(www1,,example.com)' } ) } );
+is( $err, '', 'netgroupTripleRemove works against slapd' );
+is_deeply( webserver_triples(), ['(www2,,example.com)'], 'and leaves the other one' );
+( $ret, $err )
+	= pt_try( sub { $pt->netgroupTripleRemove( { group => 'webservers', triple => '(www2,,example.com)' } ) } );
+is( $err, '', 'removing the last triple' );
+is_deeply( webserver_triples(), [], 'leaves none' );
+
+for my $triple ( '(www3,,example.com)', '(www4,,example.com)' ) {
+	( $ret, $err ) = pt_try( sub { $pt->netgroupTripleAdd( { group => 'webservers', triple => $triple } ) } );
+	is( $err, '', "netgroupTripleAdd of $triple works against slapd" );
+}
+is_deeply( webserver_triples(), [ '(www3,,example.com)', '(www4,,example.com)' ], 'and both are there' );
+( $ret, $err ) = pt_try( sub { $pt->netgroupTripleAdd( { group => 'webservers', triple => 'not a triple' } ) } );
+is( $pt->error, 34, 'something that is not a triple is refused' );
+is_deeply( webserver_triples(), [ '(www3,,example.com)', '(www4,,example.com)' ], 'and changes nothing' );
 
 # A value the schema does not allow must be rejected BY THE SERVER — this
 # exercises Plugtools's LDAP-error handling with a genuine slapd error.

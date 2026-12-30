@@ -13,6 +13,9 @@ Revision history for Plugtools
 			userRemovePassword, userCNadd, userCNremove, and
 			groupDescriptionChange.
 		-Add the config values NSScheck and netgroupbase.
+		-Add passSecretService and passPrompt for getting the bind password from
+			the Secret Service, such as KeePassXC, or the terminal. Add the errors
+			72, 73, and 74 for them.
 		-Add 'home' to 'plumod' and 'description' to 'plgmod'.
 		-Fix 'plgmod -a remove' adding the user instead.
 		-Fix 'plumod -a uid' changing the GID instead.

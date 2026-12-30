@@ -17,6 +17,7 @@ src_bin/plupass
 src_bin/plurm
 t/00-load.t
 t/01-load.t
+t/bind-password.t
 t/cli-exit-codes.t
 t/config.t
 t/ldap-netgroups.t

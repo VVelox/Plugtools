@@ -34,6 +34,10 @@ It holds the password for the bind DN, so make sure only you can read it.
 chmod 600 ~/.config/plugtoolsrc
 ```
 
+Or keep it out of the config by using `passSecretService` to fetch it from KeePassXC or
+the like, or `passPrompt` to be asked for it. See
+[configuration](docs/configuration.md#bind-password).
+
 Then...
 
 ```shell
@@ -77,6 +81,8 @@ pkg install p5-perl-ldap p5-Term-ReadKey p5-Error-Helper p5-File-BaseDir \
 cpanm Plugtools
 ```
 
+For `passSecretService`, also install `libsecret`.
+
 ### Debian
 
 ```shell
@@ -84,6 +90,8 @@ apt-get install libnet-ldap-perl libterm-readkey-perl libfile-basedir-perl \
     libstring-shellquote-perl libio-socket-ssl-perl cpanminus
 cpanm Plugtools
 ```
+
+For `passSecretService`, also install `libsecret-tools`.
 
 ## Documentation
 

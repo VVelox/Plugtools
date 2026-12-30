@@ -117,12 +117,26 @@ is( $err, '', 'netgroupTripleAdd succeeds' );
 @triples = sort $entry->get_value('nisNetgroupTriple');
 is( scalar @triples, 3, 'triple added (3 present)' );
 
+( $ret, $err ) = pt_try( sub { $pt->netgroupTripleAdd( { group => 'webservers', triple => '(www3,,example.com)' } ) } );
+isnt( $err, '', 'adding a triple it already has fails' );
+is( $pt->error, 34, 'and sets error 34' );
+( $entry, $err ) = pt_try( sub { $pt->getNetgroupEntry( { group => 'webservers' } ) } );
+is( scalar( () = $entry->get_value('nisNetgroupTriple') ), 3, 'and changes nothing' );
+
 ( $ret, $err )
 	= pt_try( sub { $pt->netgroupTripleRemove( { group => 'webservers', triple => '(www3,,example.com)' } ) } );
 is( $err, '', 'netgroupTripleRemove succeeds' );
 ( $entry, $err ) = pt_try( sub { $pt->getNetgroupEntry( { group => 'webservers' } ) } );
 @triples = sort $entry->get_value('nisNetgroupTriple');
 is_deeply( \@triples, [ '(www1,,example.com)', '(www2,,example.com)' ], 'removed triple is gone, others remain' );
+
+( $ret, $err )
+	= pt_try( sub { $pt->netgroupTripleRemove( { group => 'webservers', triple => '(nosuch,,example.com)' } ) } );
+isnt( $err, '', 'removing a triple it does not have fails' );
+is( $pt->error, 34, 'and sets error 34' );
+( $entry, $err ) = pt_try( sub { $pt->getNetgroupEntry( { group => 'webservers' } ) } );
+@triples = sort $entry->get_value('nisNetgroupTriple');
+is_deeply( \@triples, [ '(www1,,example.com)', '(www2,,example.com)' ], 'and changes nothing' );
 
 ( $ret, $err ) = pt_try( sub { $pt->netgroupTripleAdd( { group => 'webservers' } ) } );
 isnt( $err, '', 'netgroupTripleAdd without a triple fails' );

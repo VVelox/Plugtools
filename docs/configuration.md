@@ -14,12 +14,79 @@ ln -s nisabarc ~/.config/plugtoolsrc
 | key         | what                                             |
 |-------------|--------------------------------------------------|
 | `bind`      | DN to bind as, e.g. `cn=admin,dc=example,dc=com` |
-| `pass`      | password for the bind DN                         |
+| `pass`      | password for the bind DN, or see [below](#bind-password) |
 | `userbase`  | base DN for users                                |
 | `groupbase` | base DN for groups                               |
 
 The base DNs need to already exist, and the bind DN needs to be able to write
 under them and set passwords.
+
+## Bind password
+
+Instead of `pass`, the password may come from somewhere other than the config. Only
+one of the three may be used.
+
+| key                 | what                                                |
+|---------------------|-----------------------------------------------------|
+| `passSecretService` | attributes to look it up by in the Secret Service   |
+| `passPrompt`        | `1` to be asked for it on the terminal              |
+
+Either way it is only fetched once per run, when first connecting to LDAP.
+
+Neither suits a daemon, such as the web interfaces of App::Nisaba. Use `pass` for
+those.
+
+### Secret Service
+
+This works with anything that provides the Secret Service, such as KeePassXC or GNOME
+Keyring. It needs `secret-tool`, which is in the package `libsecret` on FreeBSD and
+`libsecret-tools` on Debian.
+
+```ini
+passSecretService=Title=plugtools,UserName=admin
+```
+
+It is a comma separated list of attributes, all of which need to match. Use `\,` for a
+comma in a value, such as `UserName=cn=admin\,dc=example\,dc=com`.
+
+For KeePassXC, turn on the Secret Service integration in its settings and then, in the
+settings of the database, pick the group to expose. `Title`, `UserName`, and `URL` are
+the fields of the entry.
+
+For others, `secret-tool` can add it.
+
+```shell
+secret-tool store --label='LDAP admin' service plugtools
+```
+
+```ini
+passSecretService=service=plugtools
+```
+
+To check that it can be found, which will print the password...
+
+```shell
+secret-tool lookup service plugtools
+```
+
+### Secret Service and sudo
+
+When run via sudo, the password is fetched as the user who ran sudo. That needs the
+address of their session bus. `/run/user/$UID/bus` is used if it exists, which is the
+norm on Linux with systemd. Otherwise, such as on FreeBSD, tell sudo to keep it.
+
+```shell
+sudo --preserve-env=DBUS_SESSION_BUS_ADDRESS pluadd -u vixen
+```
+
+Or always keep it via sudoers.
+
+```
+Defaults env_keep += "DBUS_SESSION_BUS_ADDRESS"
+```
+
+sudo usually changes `HOME` as well, in which case it is the `plugtoolsrc` of root that
+is read.
 
 ## LDAP connection
 

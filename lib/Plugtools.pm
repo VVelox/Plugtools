@@ -10,7 +10,9 @@ use Net::LDAP::Util qw(escape_filter_value escape_dn_value);
 use Net::LDAP::Entry;
 use Net::LDAP::Constant qw(LDAP_CONTROL_PAGED LDAP_OBJECT_CLASS_VIOLATION);
 use Net::LDAP::Control::Paged;
+use IO::Handle;
 use String::ShellQuote;
+use Term::ReadKey qw(ReadMode);
 use Net::LDAP::Extension::SetPassword;
 use base 'Error::Helper';
 
@@ -154,6 +156,9 @@ sub new {
 				69 => 'noMemberSpecified',
 				70 => 'noCN',
 				71 => 'lastCN',
+				72 => 'secretServiceFailed',
+				73 => 'passPromptFailed',
+				74 => 'passConfigInvalid',
 			},
 			fatal_flags      => {},
 			perror_not_fatal => 0,
@@ -928,6 +933,10 @@ connection is revalidated — cheaply on every call, and with a RootDSE search
 once it has sat idle — and transparently re-established when it has gone
 away or the object has been carried across a fork.
 
+If the config uses C<passSecretService> or C<passPrompt>, the password is fetched
+or asked for the first time it is needed. It is then kept for reconnecting, unless
+binding with it fails.
+
     my $ldap=$pt->connect;
 
 =cut
@@ -965,11 +974,25 @@ sub connect {
 	} ## end if ( $cached && ( $self->{ldapConnectionPid...}))
 	delete $self->{ldapConnection};
 
+	# Done before connecting so the server is not left waiting on somebody typing.
+	my $password = $self->{ini}->{''}->{pass} // $self->{bindPassword};
+	if ( !defined($password) ) {
+		if ( $self->{ini}->{''}->{passPrompt} ) {
+			$password = $self->_bindPasswordFromTerminal;
+		} else {
+			$password = $self->_bindPasswordFromSecretService;
+		}
+		return undef if !defined($password);
+		$self->{bindPassword} = $password;
+	}
+
 	my $ldap = $self->_openLDAPconnection or return undef;
 
 	#bind
-	my $mesg = $ldap->bind( $self->{ini}->{''}->{bind}, password => $self->{ini}->{''}->{pass}, );
+	my $mesg = $ldap->bind( $self->{ini}->{''}->{bind}, password => $password );
 	if ( $mesg->code ) {
+		# likely wrong, so fetch it or ask for it again next time
+		delete $self->{bindPassword};
 		$self->{error}       = 13;
 		$self->{errorString} = 'Binding to the LDAP server failed. $mesg->error="' . $mesg->error . '"';
 		$self->warn;
@@ -1030,6 +1053,148 @@ sub _openLDAPconnection {
 
 	return $ldap;
 } ## end sub _openLDAPconnection
+
+# Asks for the password of the bind DN on the terminal, with echo off. Used when
+# passPrompt is true. /dev/tty is used instead of STDIN as STDIN may be in use for
+# something else, such as the new password for plupass.
+#
+# Takes no args.
+#
+# Returns the password as a non-empty string. Errors with 73, passPromptFailed, and
+# returns undef if there is no terminal or nothing was entered, including because of
+# being interrupted.
+#
+#     my $password = $self->_bindPasswordFromTerminal;
+#     return undef if !defined($password);
+sub _bindPasswordFromTerminal {
+	my $self = $_[0];
+
+	my ( $terminal_in, $terminal_out );
+	if ( !open( $terminal_in, '<', '/dev/tty' ) || !open( $terminal_out, '>', '/dev/tty' ) ) {
+		$self->{error}       = 73;
+		$self->{errorString} = 'passPrompt is set, but there is no terminal to ask for the password on: ' . $!;
+		$self->warn;
+		return undef;
+	}
+	$terminal_out->autoflush(1);
+
+	# The eval makes sure echo is turned back on if interrupted.
+	my $password = eval {
+		local $SIG{INT}  = sub { die "interrupted\n" };
+		local $SIG{TERM} = sub { die "interrupted\n" };
+		ReadMode( 'noecho', $terminal_in );
+		print $terminal_out 'Password for ' . $self->{ini}->{''}->{bind} . ': ';
+		scalar( readline($terminal_in) );
+	};
+	ReadMode( 'restore', $terminal_in );
+	print $terminal_out "\n";
+
+	$password //= '';
+	$password =~ s/\r?\n\z//;
+
+	# Many servers treat binding with a empty password as a successful anonymous bind.
+	if ( $password eq '' ) {
+		$self->{error}       = 73;
+		$self->{errorString} = 'No password entered for "' . $self->{ini}->{''}->{bind} . '"';
+		$self->warn;
+		return undef;
+	}
+
+	return $password;
+} ## end sub _bindPasswordFromTerminal
+
+# Fetches the password of the bind DN from the Secret Service, such as KeePassXC or
+# GNOME Keyring, via secret-tool. Used when passSecretService is set. The Secret Service
+# may ask the user to unlock it or allow access, so this blocks till that is answered.
+#
+# Takes no args. The attributes to look up are the ones readConfig got from
+# passSecretService.
+#
+# Returns the password as a non-empty string. Errors with 72, secretServiceFailed, and
+# returns undef if secret-tool can't be run, it fails, or the password is empty.
+#
+#     my $password = $self->_bindPasswordFromSecretService;
+#     return undef if !defined($password);
+sub _bindPasswordFromSecretService {
+	my $self = $_[0];
+
+	my @command = $self->_secretToolCommand($>) or return undef;
+
+	my $secret_tool;
+	my $started = do {
+		# failing to run it is handled below
+		no warnings 'exec';
+		open( $secret_tool, '-|', @command );
+	};
+	if ( !$started ) {
+		$self->{error}       = 72;
+		$self->{errorString} = 'Failed to run "' . $command[0] . '" for fetching the password: ' . $!;
+		$self->warn;
+		return undef;
+	}
+
+	my $password = do { local $/; readline($secret_tool) };
+	close($secret_tool);
+
+	# Many servers treat binding with a empty password as a successful anonymous bind.
+	if ( $? || !defined($password) || $password eq '' ) {
+		$self->{error} = 72;
+		$self->{errorString}
+			= 'secret-tool did not return a password for passSecretService, "'
+			. $self->{ini}->{''}->{passSecretService}
+			. '". Either nothing matches, access was refused, or no Secret Service is running. Wait status '
+			. $?;
+		$self->warn;
+		return undef;
+	} ## end if ( $? || !defined($password) || $password...)
+
+	return $password;
+} ## end sub _bindPasswordFromSecretService
+
+# Puts together the command for looking up the password of the bind DN. Root can't use
+# the session bus of the user who ran sudo, so in that case secret-tool is ran as them.
+#
+# args...
+#
+# - $effective_uid :: The numeric UID it will be ran by. This is $> outside of tests.
+#
+# Returns the command as a list, ready for the list form of open. If it was ran via sudo
+# and the session bus of the user can't be found, it errors with 72, secretServiceFailed, and
+# returns a empty list.
+#
+#     my @command = $self->_secretToolCommand($>) or return undef;
+#
+#     # normally
+#     ( 'secret-tool', 'lookup', 'Title', 'plugtools' )
+#
+#     # as root via sudo by UID 1001
+#     ( 'sudo', '-n', '-u', '#1001', '--', 'env', 'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus',
+#         'secret-tool', 'lookup', 'Title', 'plugtools' )
+sub _secretToolCommand {
+	my ( $self, $effective_uid ) = @_;
+
+	my @lookup = ( 'secret-tool', 'lookup', @{ $self->{secretServiceAttributes} } );
+
+	# SUDO_UID is 0 if it was root that ran sudo
+	return @lookup if $effective_uid != 0 || !$ENV{SUDO_UID};
+
+	my $bus_address = $ENV{DBUS_SESSION_BUS_ADDRESS};
+	my $bus_socket  = '/run/user/' . $ENV{SUDO_UID} . '/bus';
+	if ( !$bus_address && -S $bus_socket ) {
+		$bus_address = 'unix:path=' . $bus_socket;
+	}
+	if ( !$bus_address ) {
+		$self->{error} = 72;
+		$self->{errorString}
+			= 'Unable to find the session bus of the user who ran sudo, which is needed for passSecretService. '
+			. 'Try sudo --preserve-env=DBUS_SESSION_BUS_ADDRESS';
+		$self->warn;
+		return ();
+	}
+
+	return ( 'sudo', '-n', '-u', '#' . $ENV{SUDO_UID},
+		'--', 'env', 'DBUS_SESSION_BUS_ADDRESS=' . $bus_address, @lookup );
+} ## end sub _secretToolCommand
 
 =head2 deleteGroup
 
@@ -2762,7 +2927,8 @@ sub netgroupDescriptionChange {
 
 =head2 netgroupTripleAdd
 
-Adds a nisNetgroupTriple value to a nisNetgroup entry.
+Adds a nisNetgroupTriple value to a nisNetgroup entry. It is an error if the netgroup
+already has it.
 
 =head3 args hash
 
@@ -2821,7 +2987,16 @@ sub netgroupTripleAdd {
 		return undef;
 	}
 
-	$entry->add( nisNetgroupTriple => $args{triple} );
+	# The NIS schema has no equality matching rule for triples, so a LDAP server is not able to
+	# add one if there already are any. All of them have to be written back instead.
+	my @triples = $entry->get_value('nisNetgroupTriple');
+	if ( grep { $_ eq $args{triple} } @triples ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'The netgroup "' . $args{group} . '" already has the triple "' . $args{triple} . '"';
+		$self->warn;
+		return undef;
+	}
+	$entry->replace( nisNetgroupTriple => [ @triples, $args{triple} ] );
 
 	my $update = $entry->update($ldap);
 	if ( $update->code ) {
@@ -2836,7 +3011,8 @@ sub netgroupTripleAdd {
 
 =head2 netgroupTripleRemove
 
-Removes a nisNetgroupTriple value from a nisNetgroup entry.
+Removes a nisNetgroupTriple value from a nisNetgroup entry. It is an error if the
+netgroup does not have it.
 
 =head3 args hash
 
@@ -2895,7 +3071,17 @@ sub netgroupTripleRemove {
 		return undef;
 	}
 
-	$entry->delete( nisNetgroupTriple => [ $args{triple} ] );
+	# The NIS schema has no equality matching rule for triples, so a LDAP server is not able to
+	# delete just one of them. The others have to be written back instead.
+	my @triples   = $entry->get_value('nisNetgroupTriple');
+	my @remaining = grep { $_ ne $args{triple} } @triples;
+	if ( @remaining == @triples ) {
+		$self->{error}       = 34;
+		$self->{errorString} = 'The netgroup "' . $args{group} . '" does not have the triple "' . $args{triple} . '"';
+		$self->warn;
+		return undef;
+	}
+	$entry->replace( nisNetgroupTriple => \@remaining );
 
 	my $update = $entry->update($ldap);
 	if ( $update->code ) {
@@ -3094,7 +3280,6 @@ sub readConfig {
 	#puts together a array to check for the required ones
 	my @required;
 	push( @required, 'bind' );
-	push( @required, 'pass' );
 	push( @required, 'userbase' );
 	push( @required, 'groupbase' );
 
@@ -3112,6 +3297,48 @@ sub readConfig {
 
 		$int++;
 	} ## end while ( defined( $required[$int] ) )
+
+	#exactly one way of getting the password is needed
+	my @password_sources = grep { defined( $ini->{''}->{$_} ) } ( 'pass', 'passSecretService' );
+	push( @password_sources, 'passPrompt' ) if $ini->{''}->{passPrompt};
+	if ( !@password_sources ) {
+		$self->{error} = 2;
+		$self->{errorString}
+			= 'The required variable "pass" is not defined in the config, "'
+			. $config
+			. '", and neither is passSecretService or passPrompt';
+		$self->warn;
+		return undef;
+	}
+	if ( @password_sources > 1 ) {
+		$self->{error} = 74;
+		$self->{errorString}
+			= 'Only one of ' . join( ', ', @password_sources ) . ' may be used in the config, "' . $config . '"';
+		$self->warn;
+		return undef;
+	}
+
+	#split name=value,name=value into a list of names and values, with \, being a comma in a value
+	my @secret_service_attributes;
+	if ( defined( $ini->{''}->{passSecretService} ) ) {
+		#-1 so a empty value or trailing comma is seen as a mistake instead of being dropped
+		my @pairs = split( /(?<!\\),/, $ini->{''}->{passSecretService}, -1 );
+		foreach my $pair ( @pairs ? @pairs : ('') ) {
+			my ( $name, $value ) = $pair =~ /^\s*([^=]*[^=\s])\s*=(.+)$/;
+			if ( !defined($name) ) {
+				$self->{error} = 74;
+				$self->{errorString}
+					= 'passSecretService in the config, "'
+					. $config
+					. '", is not a comma separated list of name=value. The bad part is "'
+					. $pair . '"';
+				$self->warn;
+				return undef;
+			} ## end if ( !defined($name) )
+			$value =~ s/\\,/,/g;
+			push( @secret_service_attributes, $name, $value );
+		} ## end foreach my $pair ( @pairs ? @pairs : ('') )
+	} ## end if ( defined( $ini->{''}->{passSecretService...}))
 
 	#define the defaults if they are not defined
 	if ( !defined( $ini->{''}->{UIDstart} ) ) {
@@ -3181,7 +3408,11 @@ sub readConfig {
 	}
 
 	#if we get here, the ini is good... so we save it
-	$self->{ini} = $ini;
+	$self->{ini}                     = $ini;
+	$self->{secretServiceAttributes} = \@secret_service_attributes;
+
+	#it may be for a different bind DN or server now
+	delete $self->{bindPassword};
 
 	return 1;
 } ## end sub readConfig
@@ -6287,13 +6518,26 @@ No CN (common name) value specified.
 
 Cannot remove the last cn value from a user entry.
 
+=head2 72, secretServiceFailed
+
+Could not get the password for the bind DN from the Secret Service.
+
+=head2 73, passPromptFailed
+
+Could not ask for the password for the bind DN on the terminal, or none was entered.
+
+=head2 74, passConfigInvalid
+
+More than one of pass, passSecretService, and passPrompt is set in the config, or
+passSecretService is malformed.
+
 =head1 CONFIG FILE
 
 The default is xdg_config_home().'/plugtoolsrc', which wraps
 around to "~/.config/plugtoolsrc". The file format is ini.
 
-The only required ones are 'bind', 'pass', 'groupbase', and
-'userbase'.
+The only required ones are 'bind', 'groupbase', 'userbase', and one of
+'pass', 'passSecretService', or 'passPrompt'.
 
     bind=cn=admin,dc=foo,dc=bar
     pass=somebl00dyp@ssw0rd
@@ -6307,6 +6551,27 @@ This is the DN to bind as.
 =head2 pass
 
 This is the password for the bind DN.
+
+=head2 passSecretService
+
+Fetch the password for the bind DN from the Secret Service, such as KeePassXC or
+GNOME Keyring, instead of having it in the config. This needs secret-tool, which is
+part of libsecret.
+
+The value is a comma separated list of the attributes to look up. Use '\,' for a
+comma in a value.
+
+    passSecretService=Title=plugtools,UserName=cn=admin\,dc=foo\,dc=bar
+
+When ran via sudo, the Secret Service of the user who ran sudo is used. If their
+session bus is not at '/run/user/$UID/bus', such as on FreeBSD, sudo needs to be told
+to keep the address of it.
+
+    sudo --preserve-env=DBUS_SESSION_BUS_ADDRESS pluadd -u someUser
+
+=head2 passPrompt
+
+If true, ask for the password for the bind DN on the terminal. The default is '0'.
 
 =head2 userbase
 
